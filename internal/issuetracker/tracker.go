@@ -40,12 +40,13 @@ type IssueComment struct {
 
 // IssueStatus represents the current state and assignment of an issue.
 type IssueStatus struct {
-	State        string    // e.g. "In Progress", "Todo", "Done"
-	StateType    string    // Linear workflow state type: triage/backlog/unstarted/started/completed/canceled (empty if unknown/unsupported)
-	AssigneeName string    // display name of assignee, empty if unassigned
-	DelegateName string    // display name of the agent this issue is delegated to (Linear's native delegate field), empty if none
-	AssignedAt   time.Time // when the issue was last updated (proxy for assignment recency)
-	InternalID   string    // provider's internal UUID (needed for mutations)
+	State         string    // e.g. "In Progress", "Todo", "Done"
+	StateType     string    // Linear workflow state type: triage/backlog/unstarted/started/completed/canceled (empty if unknown/unsupported)
+	AssigneeName  string    // display name of assignee, empty if unassigned
+	AssigneeEmail string    // email of assignee, empty if unassigned or unknown
+	DelegateName  string    // display name of the agent this issue is delegated to (Linear's native delegate field), empty if none
+	AssignedAt    time.Time // when the issue was last updated (proxy for assignment recency)
+	InternalID    string    // provider's internal UUID (needed for mutations)
 }
 
 // IsDelegated reports whether the issue has been delegated to an agent (e.g.
@@ -65,9 +66,37 @@ var terminalStates = map[string]bool{
 	"duplicate": true,
 }
 
-// IsDone returns true if the issue is in a terminal state (Done, Canceled, etc.).
+// IsDone returns true if the issue is in a terminal state (Done, Canceled,
+// etc.). Linear's workflow state type (completed/canceled) is authoritative
+// when known, so a team-renamed terminal state (e.g. "Shipped") still counts.
 func (s *IssueStatus) IsDone() bool {
+	switch s.StateType {
+	case "completed", "canceled":
+		return true
+	}
 	return terminalStates[strings.ToLower(s.State)]
+}
+
+// notCompletedTerminalStates are terminal state names that mean the work was
+// dropped, not done. Keys are lowercase.
+var notCompletedTerminalStates = map[string]bool{
+	"cancelled": true, //nolint:misspell // Linear uses British spelling
+	"canceled":  true,
+	"duplicate": true,
+	"won't fix": true,
+}
+
+// IsCompleted reports whether the issue's work was actually completed — the
+// only terminal outcome a recurrence counts as a regression of. Linear's
+// state type is authoritative when known; otherwise the name-based IsDone
+// check must match a non-cancel name (canceled/duplicate/won't fix are
+// terminal but not completed).
+func (s *IssueStatus) IsCompleted() bool {
+	if s.StateType != "" {
+		return s.StateType == "completed"
+	}
+	name := strings.ToLower(s.State)
+	return terminalStates[name] && !notCompletedTerminalStates[name]
 }
 
 // IsActivelyAssigned returns true if the issue has an assignee whose
@@ -148,6 +177,18 @@ type Tracker interface {
 	// deliberately cannot express status, assignee, label, or project
 	// changes. Empty fields are left unchanged.
 	UpdateIssue(ctx context.Context, ref *IssueRef, opts UpdateIssueOpts) error
+
+	// SearchIssues runs a full-text search and returns up to limit matches.
+	// Returns nil, nil if the provider doesn't support search.
+	SearchIssues(ctx context.Context, term string, limit int) ([]IssueSummary, error)
+}
+
+// IssueSummary is a lightweight search hit.
+type IssueSummary struct {
+	Identifier    string
+	Title         string
+	AssigneeEmail string
+	UpdatedAt     time.Time
 }
 
 // CreateIssueOpts holds parameters for creating a new issue.
@@ -202,6 +243,10 @@ func (NoopTracker) GetIssueStatus(context.Context, *IssueRef) (*IssueStatus, err
 func (NoopTracker) PostComment(context.Context, *IssueRef, string) error            { return nil }
 func (NoopTracker) UpdateIssue(context.Context, *IssueRef, UpdateIssueOpts) error {
 	return fmt.Errorf("issue tracker not configured")
+}
+
+func (NoopTracker) SearchIssues(context.Context, string, int) ([]IssueSummary, error) {
+	return nil, nil
 }
 
 // NewTracker creates a Tracker from config. Returns NoopTracker when disabled.

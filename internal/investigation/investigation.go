@@ -16,7 +16,9 @@ type Findings struct {
 	Feasible           bool       `json:"feasible"`
 	Title              string     `json:"title"`
 	Problem            string     `json:"problem"`
-	RootCause          string     `json:"root_cause"` // hypothesis-phrased
+	RootCause          string     `json:"root_cause"`        // hypothesis-phrased
+	ProposedSolution   string     `json:"proposed_solution"` // concrete change: files, approach, risks
+	Impact             string     `json:"impact"`            // users/events/frequency, from Sentry/PostHog/data
 	Evidence           []Evidence `json:"evidence"`
 	Scope              []string   `json:"scope"`
 	NonGoals           []string   `json:"non_goals"`
@@ -81,4 +83,20 @@ type Findings struct {
 	// ticket.Engine.file copies this straight into
 	// issuetracker.CreateIssueOpts.Assignees.
 	LinearResolvedAssignees []string `json:"-"`
+
+	// OwnerNote is set by the incident flow (never by the model, hence
+	// json:"-") and rendered as the ticket body's "Owner" section: who was
+	// picked to own the ticket and why.
+	OwnerNote string `json:"-"`
+
+	// PreviousIssueURL is set by ticket.Engine when an indexed ticket for the
+	// same external key is already done and the problem recurred (never by
+	// the model, hence json:"-"); the body then says "Regression of <url>."
+	PreviousIssueURL string `json:"-"`
+
+	// UnavailableSources lists the configured data sources that were
+	// unhealthy during this investigation (copied from Request.Unavailable
+	// by cmd's runInvestigation, never by the model, hence json:"-"). The
+	// ticket body notes them so readers know what the analysis could not see.
+	UnavailableSources []string `json:"-"`
 }

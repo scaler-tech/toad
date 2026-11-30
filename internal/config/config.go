@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/scaler-tech/toad/internal/toadpath"
@@ -28,6 +29,7 @@ type Config struct {
 	Intake       IntakeConfig       `yaml:"intake"`
 	Ticket       TicketConfig       `yaml:"ticket"`
 	ReleaseNotes ReleaseNotesConfig `yaml:"release_notes"`
+	Incident     IncidentConfig     `yaml:"incident"`
 }
 
 type SlackConfig struct {
@@ -113,6 +115,7 @@ type AgentConfig struct {
 	AppendSystemPrompt string                     `yaml:"append_system_prompt"` // extra instructions for all agent runs
 	MCPServers         map[string]MCPServerConfig `yaml:"mcp_servers"`
 	FallbackAPIKeyEnv  string                     `yaml:"fallback_api_key_env"`
+	MCPAlertChannel    string                     `yaml:"mcp_alert_channel"` // channel NAME; "" = no alerts
 }
 
 type LogConfig struct {
@@ -149,10 +152,78 @@ type ReleaseNotesConfig struct {
 	Channel string `yaml:"channel"` // channel NAME (not ID); empty disables the feature
 }
 
+// IncidentConfig controls the incident flow: every alert in a configured
+// incident channel gets a root-cause investigation, a Linear ticket and an owner.
+// Incident modes (incident.mode).
+const (
+	IncidentModeOff    = "off"
+	IncidentModeShadow = "shadow"
+	IncidentModeLive   = "live"
+)
+
+type IncidentConfig struct {
+	Mode       string                     `yaml:"mode"`     // IncidentModeOff (default) | IncidentModeShadow | IncidentModeLive
+	Channels   map[string]IncidentChannel `yaml:"channels"` // key = channel NAME
+	Model      string                     `yaml:"model"`    // default "claude-fable-5-2"
+	TimeoutMin int                        `yaml:"timeout_minutes"`
+	MaxPerHour int                        `yaml:"max_per_hour"`
+	Owners     OwnersConfig               `yaml:"owners"`
+	Delegate   DelegateConfig             `yaml:"delegate"`
+}
+
+// IncidentChannel maps an incident channel to a Linear team and optional project.
+type IncidentChannel struct {
+	Team    string `yaml:"team"` // Linear team key/name
+	Project string `yaml:"project"`
+}
+
+// OwnersConfig tunes owner resolution for incident tickets.
+type OwnersConfig struct {
+	Roster       []RosterMember `yaml:"roster"`
+	BotAuthors   []string       `yaml:"bot_authors"`
+	HistoryDays  int            `yaml:"history_days"`
+	HalfLifeDays int            `yaml:"half_life_days"`
+	ClearShare   float64        `yaml:"clear_share"`
+	MinWeight    float64        `yaml:"min_weight"`
+	RelatedDays  int            `yaml:"related_days"`
+}
+
+// RosterMember is an assignable person: Linear email plus git identities.
+type RosterMember struct {
+	Email  string   `yaml:"email"`  // Linear email
+	Git    []string `yaml:"git"`    // git author emails and/or names
+	Active *bool    `yaml:"active"` // nil = true
+}
+
+// IsActive reports whether the member can be assigned (nil Active means yes).
+func (m RosterMember) IsActive() bool { return m.Active == nil || *m.Active }
+
+// DelegateConfig controls handing incident tickets to a Linear agent.
+type DelegateConfig struct {
+	Enabled       bool    `yaml:"enabled"`
+	Agent         string  `yaml:"agent"`
+	MinConfidence float64 `yaml:"min_confidence"`
+}
+
+// IsIncidentChannel returns the channel's config when name is an incident
+// channel. Always false when the incident flow is off.
+func (c IncidentConfig) IsIncidentChannel(name string) (IncidentChannel, bool) {
+	if c.Mode == IncidentModeOff {
+		return IncidentChannel{}, false
+	}
+	ch, ok := c.Channels[name]
+	return ch, ok
+}
+
 type MCPServerConfig struct {
-	URL          string `yaml:"url"`
-	Command      string `yaml:"command"`
-	AuthTokenEnv string `yaml:"auth_token_env"`
+	URL          string            `yaml:"url"`
+	Command      string            `yaml:"command"`
+	Args         []string          `yaml:"args"`
+	Env          map[string]string `yaml:"env"`            // values may contain ${VAR}
+	Headers      map[string]string `yaml:"headers"`        // values may contain ${VAR}
+	AuthTokenEnv string            `yaml:"auth_token_env"` // Bearer shorthand
+	AllowedTools []string          `yaml:"allowed_tools"`  // bare tool names; empty = all (warned)
+	Hint         string            `yaml:"hint"`           // one-paragraph usage guidance for the prompt
 }
 
 func defaults() *Config {
@@ -215,6 +286,23 @@ func defaults() *Config {
 		Ticket: TicketConfig{
 			AutoFile:           true,
 			AutoFileConfidence: 0.85,
+		},
+		Incident: IncidentConfig{
+			Mode:       IncidentModeOff,
+			Model:      "claude-fable-5-2",
+			TimeoutMin: 15,
+			MaxPerHour: 12,
+			Owners: OwnersConfig{
+				HistoryDays:  365,
+				HalfLifeDays: 90,
+				ClearShare:   0.5,
+				MinWeight:    1.0,
+				RelatedDays:  180,
+			},
+			Delegate: DelegateConfig{
+				Agent:         "Biome",
+				MinConfidence: 0.8,
+			},
 		},
 	}
 }
@@ -359,11 +447,35 @@ func Validate(cfg *Config) error {
 	// client config used to reach MCP servers from agent runs; distinct from
 	// the mcp: section, which configures toad's own inbound MCP server).
 	for name, mcp := range cfg.Agent.MCPServers {
+		// Names and tools become --allowedTools entries
+		// (mcp__<server>__<tool>); anything outside this charset (e.g.
+		// "a,Bash") could smuggle extra tool grants into that list.
+		if !mcpIdentRe.MatchString(name) {
+			return fmt.Errorf("agent.mcp_servers.%q: name must match %s", name, mcpIdentRe)
+		}
+		for _, tool := range mcp.AllowedTools {
+			if !mcpIdentRe.MatchString(tool) {
+				return fmt.Errorf("agent.mcp_servers.%s: allowed_tools entry %q must match %s", name, tool, mcpIdentRe)
+			}
+		}
 		if mcp.URL == "" && mcp.Command == "" {
 			return fmt.Errorf("agent.mcp_servers.%s: url or command required", name)
 		}
 		if mcp.URL != "" && mcp.Command != "" {
 			return fmt.Errorf("agent.mcp_servers.%s: url and command are mutually exclusive", name)
+		}
+		if mcp.URL != "" && (len(mcp.Args) > 0 || len(mcp.Env) > 0) {
+			return fmt.Errorf("agent.mcp_servers.%s: args/env require command", name)
+		}
+		if mcp.Command != "" && len(mcp.Headers) > 0 {
+			return fmt.Errorf("agent.mcp_servers.%s: headers require url", name)
+		}
+		if mcp.AuthTokenEnv != "" {
+			for h := range mcp.Headers {
+				if strings.EqualFold(h, "Authorization") {
+					return fmt.Errorf("agent.mcp_servers.%s: auth_token_env and an Authorization header are mutually exclusive", name)
+				}
+			}
 		}
 	}
 	// AutoFileConfidence is a 0-1 fraction (e.g. 0.85), not a percentage — a
@@ -373,6 +485,9 @@ func Validate(cfg *Config) error {
 	// is rejected.
 	if cfg.Ticket.AutoFileConfidence != 0 && (cfg.Ticket.AutoFileConfidence <= 0 || cfg.Ticket.AutoFileConfidence > 1) {
 		return fmt.Errorf("ticket.auto_file_confidence must be greater than 0 and at most 1 (e.g. 0.85), got %v", cfg.Ticket.AutoFileConfidence)
+	}
+	if err := validateIncident(cfg.Incident); err != nil {
+		return err
 	}
 	// TLS is either real or off — cfg.MCP.TLS being cosmetic (accepted but
 	// never used to actually serve TLS) is exactly the footgun this closes.
@@ -387,6 +502,40 @@ func Validate(cfg *Config) error {
 		if len(missing) > 0 {
 			return fmt.Errorf("%s required when mcp.tls is enabled", strings.Join(missing, " and "))
 		}
+	}
+	return nil
+}
+
+// mcpIdentRe constrains MCP server names and allowed_tools entries.
+var mcpIdentRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func validateIncident(inc IncidentConfig) error {
+	switch inc.Mode {
+	case IncidentModeOff, IncidentModeShadow, IncidentModeLive:
+	default:
+		return fmt.Errorf("incident.mode must be off, shadow or live, got %q", inc.Mode)
+	}
+	if inc.Mode == IncidentModeOff {
+		return nil
+	}
+	for name, ch := range inc.Channels {
+		if ch.Team == "" {
+			return fmt.Errorf("incident.channels.%s: team is required", name)
+		}
+	}
+	if inc.TimeoutMin <= 0 {
+		return fmt.Errorf("incident.timeout_minutes must be greater than 0, got %d", inc.TimeoutMin)
+	}
+	if inc.MaxPerHour <= 0 {
+		return fmt.Errorf("incident.max_per_hour must be greater than 0, got %d", inc.MaxPerHour)
+	}
+	for i, m := range inc.Owners.Roster {
+		if strings.TrimSpace(m.Email) == "" {
+			return fmt.Errorf("incident.owners.roster[%d]: email is required", i)
+		}
+	}
+	if inc.Mode == IncidentModeLive && len(inc.Owners.Roster) == 0 {
+		return fmt.Errorf("incident.owners.roster required in live mode")
 	}
 	return nil
 }

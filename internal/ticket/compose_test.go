@@ -74,3 +74,97 @@ func TestComposeBody_OmitsEmptySections(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeBody_ProposedSolutionImpactOwner(t *testing.T) {
+	f := investigation.Findings{
+		Problem:          "Checkout throws a TypeError.",
+		RootCause:        "cart.total is likely undefined for guest carts.",
+		ProposedSolution: "Default cart.total to 0 in checkout/cart.ts.",
+		Impact:           "About 40 users and 120 events in the last hour.",
+		OwnerNote:        "Jane Doe — last changed checkout/cart.ts.",
+		PreviousIssueURL: "https://linear.app/toad/issue/TOAD-3",
+		Scope:            []string{"Guard cart.total"},
+	}
+
+	got := ComposeBody(f, "", "inv-9")
+
+	want := "## Problem\n\n" +
+		"Checkout throws a TypeError.\n\n" +
+		"Regression of https://linear.app/toad/issue/TOAD-3.\n\n" +
+		"## Root cause (hypothesis)\n\n" +
+		"cart.total is likely undefined for guest carts.\n\n" +
+		"## Proposed solution\n\n" +
+		"Default cart.total to 0 in checkout/cart.ts.\n\n" +
+		"## Impact\n\n" +
+		"About 40 users and 120 events in the last hour.\n\n" +
+		"## Owner\n\n" +
+		"Jane Doe — last changed checkout/cart.ts.\n\n" +
+		"## Scope\n\n" +
+		"- Guard cart.total\n\n" +
+		"---\n" +
+		"toad:investigation inv-9"
+
+	if got != want {
+		t.Errorf("ComposeBody() mismatch\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+func TestComposeBody_UnavailableSourcesLine(t *testing.T) {
+	f := investigation.Findings{
+		Problem:            "Checkout throws a TypeError.",
+		UnavailableSources: []string{"metabase", "posthog"},
+	}
+
+	got := ComposeBody(f, "", "inv-9")
+
+	want := "## Problem\n\n" +
+		"Checkout throws a TypeError.\n\n" +
+		"_Data sources unavailable during this investigation: metabase, posthog._\n\n" +
+		"---\n" +
+		"toad:investigation inv-9"
+	if got != want {
+		t.Errorf("ComposeBody() mismatch\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+func TestComposeBody_AgentNotesBlock(t *testing.T) {
+	f := investigation.Findings{
+		Problem:          "Checkout throws a TypeError.",
+		ProposedSolution: "1. Default cart.total to 0.\n2. Add a guest-cart test.",
+		Evidence: []investigation.Evidence{
+			{Kind: "file", Ref: "checkout/cart.ts:42", Note: "reads total without a guard"},
+			{Kind: "sentry", Ref: "WEB-12", Note: "stack trace"},
+			{Kind: "file", Ref: "checkout/cart_test.ts:10"},
+		},
+	}
+
+	got := ComposeBody(f, "", "inv-9")
+
+	wantBlock := "+++ Agent notes\n\n" +
+		"Evidence files:\n" +
+		"- `checkout/cart.ts:42` — reads total without a guard\n" +
+		"- `checkout/cart_test.ts:10`\n\n" +
+		"Proposed solution steps:\n" +
+		"1. Default cart.total to 0.\n2. Add a guest-cart test.\n\n" +
+		"+++"
+	if !strings.HasSuffix(got, wantBlock) {
+		t.Errorf("ComposeBody() missing agent notes block\n--- got ---\n%s\n--- want block ---\n%s", got, wantBlock)
+	}
+	if strings.Contains(got, "+++ Agent notes\n\nEvidence files:\n- `sentry") {
+		t.Error("agent notes must list only file evidence refs")
+	}
+	if !strings.Contains(got, "---\ntoad:investigation inv-9\n\n+++ Agent notes") {
+		t.Errorf("agent notes block must come at the very end, after the footer, got:\n%s", got)
+	}
+}
+
+func TestComposeBody_NoAgentNotesWithoutFileEvidence(t *testing.T) {
+	f := investigation.Findings{
+		Problem:          "Checkout throws a TypeError.",
+		ProposedSolution: "Default cart.total to 0.",
+		Evidence:         []investigation.Evidence{{Kind: "sentry", Ref: "WEB-12"}},
+	}
+	if got := ComposeBody(f, "", ""); strings.Contains(got, "+++") {
+		t.Errorf("no agent notes block expected without file evidence, got:\n%s", got)
+	}
+}

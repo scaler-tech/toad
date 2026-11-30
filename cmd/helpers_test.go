@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -346,5 +347,12 @@ func TestWaitForBackgroundWork_TimesOutOnStuckGoroutine(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Errorf("expected waitForBackgroundWork to return promptly after its timeout, took %v", elapsed)
+	}
+}
+
+func TestDeniedReadPaths(t *testing.T) {
+	got := deniedReadPaths("/home/toad/.toad")
+	if !reflect.DeepEqual(got, []string{"/home/toad/.toad", "/proc"}) {
+		t.Errorf("deniedReadPaths = %v, want toad home and /proc", got)
 	}
 }

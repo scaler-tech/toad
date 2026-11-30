@@ -40,6 +40,7 @@ const (
 	SourceCTA        Source = "cta"
 	SourceDigest     Source = "digest"
 	SourceEscalation Source = "escalation"
+	SourceIncident   Source = "incident"
 )
 
 // Store is the persistence dependency for the ticket index, implemented by
@@ -57,6 +58,8 @@ type Engine struct {
 	store     Store
 	cfg       config.TicketConfig
 	permalink func(channel, ts string) (string, error)
+	// now is the clock (time.Now by default; tests inject a fixed one).
+	now func() time.Time
 
 	// keyLocksMu guards keyLocks itself; keyLocks holds one mutex per
 	// external key, acquired for the full get -> create/comment -> upsert
@@ -83,6 +86,7 @@ func New(tr issuetracker.Tracker, store Store, cfg config.TicketConfig,
 		store:     store,
 		cfg:       cfg,
 		permalink: permalink,
+		now:       time.Now,
 		keyLocks:  map[string]*sync.Mutex{},
 	}
 }
@@ -151,6 +155,17 @@ func ExternalKey(f investigation.Findings, channel, threadTS string) string {
 	return "thread:" + channel + ":" + threadTS
 }
 
+// reobserveCommentInterval throttles re-observation comments: a repeat
+// observation less than this long after the last one bumps last_seen but
+// posts no comment, so an alert storm can't flood a ticket.
+const reobserveCommentInterval = time.Hour
+
+// ErrNotOpen is returned by Reobserve when the key has no indexed ticket, or
+// its ticket is completed: there is nothing open to re-observe, so the caller
+// should investigate and call FileOrUpdate instead. A canceled/duplicate
+// ticket still counts as tracked (see IssueStatus.IsCompleted).
+var ErrNotOpen = errors.New("ticket: no open ticket for key")
+
 // FileResult is the outcome of FileOrUpdate.
 type FileResult struct {
 	Ref            *issuetracker.IssueRef
@@ -160,6 +175,15 @@ type FileResult struct {
 // FileOrUpdate files a new ticket for f, or — if a ticket was already filed
 // for this external key — posts a re-observation comment on the existing
 // ticket instead of creating a duplicate.
+//
+// Regression-aware: when the indexed ticket is completed, the problem has
+// come back after it was fixed, so toad files a NEW ticket whose body says
+// "Regression of <old url>." and re-points the same index key at it. A
+// canceled/duplicate/won't-fix ticket is NOT a regression trigger: someone
+// decided not to fix it, so the recurrence counts as tracked (last_seen is
+// bumped, no comment is posted). If the status fetch fails, toad cannot
+// tell, and keeps the reobserve behavior (comment on the existing ticket)
+// rather than risk a duplicate.
 func (e *Engine) FileOrUpdate(ctx context.Context, f investigation.Findings,
 	channel, threadTS, investigationID string, src Source) (*FileResult, error) {
 	key := ExternalKey(f, channel, threadTS)
@@ -177,9 +201,114 @@ func (e *Engine) FileOrUpdate(ctx context.Context, f investigation.Findings,
 		return nil, fmt.Errorf("looking up ticket index for %s: %w", key, err)
 	}
 	if existing != nil {
-		return e.reobserve(ctx, existing, f, key, permalink, src)
+		result, done, err := e.lockedHit(ctx, existing, f, key, permalink, src)
+		if !done {
+			return result, err
+		}
+		slog.Info("indexed ticket is completed, filing regression ticket",
+			"key", key, "previous_issue", existing.IssueID)
+		f.PreviousIssueURL = existing.IssueURL
 	}
 	return e.file(ctx, f, key, investigationID, permalink, src)
+}
+
+// lockedHit is the shared hit path of FileOrUpdate and Reobserve; the
+// caller MUST hold the per-key lock and pass the index row it read under
+// that lock. It fetches the ticket status once. A completed ticket returns
+// done=true and touches nothing (no comment, no upsert) — the caller
+// decides what a completed ticket means (FileOrUpdate: file a regression;
+// Reobserve: ErrNotOpen). Otherwise it re-observes: delegated and canceled
+// tickets get no comment, and a status fetch error keeps the comment (see
+// reobserve).
+func (e *Engine) lockedHit(ctx context.Context, existing *state.TicketIndexEntry,
+	f investigation.Findings, key, permalink string, src Source) (result *FileResult, done bool, err error) {
+	status, statusErr := e.issueStatus(ctx, existing)
+	if statusErr == nil && status != nil && status.IsCompleted() {
+		return nil, true, nil
+	}
+	result, err = e.reobserve(ctx, existing, f, key, permalink, src, status, statusErr)
+	return result, false, err
+}
+
+// LookupOpen returns the indexed ticket for key when it exists and is not
+// completed (a canceled/duplicate ticket counts as tracked); nil, nil
+// otherwise. It is a read-only pre-check (e.g. before
+// spending an investigation on an alert that is already tracked): it never
+// comments or files. The per-key lock is held only for the index read, not
+// across the tracker status call, so a slow Linear response never blocks a
+// concurrent FileOrUpdate on the same key. A status fetch error returns the
+// entry as open — the conservative answer, since the later FileOrUpdate
+// re-checks under the lock anyway.
+func (e *Engine) LookupOpen(ctx context.Context, key string) (*state.TicketIndexEntry, error) {
+	unlock := e.lockKey(key)
+	existing, err := e.store.GetTicketIndex(key)
+	unlock()
+	if err != nil {
+		return nil, fmt.Errorf("looking up ticket index for %s: %w", key, err)
+	}
+	if existing == nil {
+		return nil, nil
+	}
+
+	status, err := e.issueStatus(ctx, existing)
+	if err != nil {
+		slog.Warn("open-ticket lookup status check failed, treating ticket as open",
+			"issue", existing.IssueID, "error", err)
+		return existing, nil
+	}
+	if status != nil && status.IsCompleted() {
+		return nil, nil
+	}
+	return existing, nil
+}
+
+// Reobserve posts the recurrence comment and bumps last_seen for an
+// existing open entry (wraps reobserve). It takes the per-key lock so it
+// serializes with FileOrUpdate on the same key, and re-reads the index row
+// under that lock: only entry.ExternalKey is used, because the caller's
+// entry may be stale (e.g. the key was re-pointed to a regression ticket
+// since LookupOpen). When the row is missing or its ticket is completed, it
+// does nothing and returns ErrNotOpen. Like FileOrUpdate's hit path, it
+// never comments on a ticket delegated to an agent.
+func (e *Engine) Reobserve(ctx context.Context, entry *state.TicketIndexEntry, f investigation.Findings,
+	channel, threadTS string, src Source) (*FileResult, error) {
+	if entry == nil {
+		return nil, errors.New("reobserve: nil ticket index entry")
+	}
+	key := entry.ExternalKey
+	unlock := e.lockKey(key)
+	defer unlock()
+
+	current, err := e.store.GetTicketIndex(key)
+	if err != nil {
+		return nil, fmt.Errorf("looking up ticket index for %s: %w", key, err)
+	}
+	if current == nil {
+		return nil, ErrNotOpen
+	}
+
+	permalink := e.resolvePermalink(channel, threadTS)
+	result, done, err := e.lockedHit(ctx, current, f, key, permalink, src)
+	if done {
+		return nil, ErrNotOpen
+	}
+	return result, err
+}
+
+// issueStatus fetches the live tracker status of an indexed ticket. A nil
+// status with a nil error means the tracker had nothing to report (e.g. no
+// credentials, or the issue was not found).
+func (e *Engine) issueStatus(ctx context.Context, entry *state.TicketIndexEntry) (*issuetracker.IssueStatus, error) {
+	return e.tracker.GetIssueStatus(ctx, indexRef(entry))
+}
+
+// indexRef builds the tracker ref for an indexed ticket.
+func indexRef(entry *state.TicketIndexEntry) *issuetracker.IssueRef {
+	return &issuetracker.IssueRef{
+		Provider: "linear",
+		ID:       entry.IssueID,
+		URL:      entry.IssueURL,
+	}
 }
 
 // reobserve handles the hit path: an existing ticket already covers this
@@ -189,36 +318,49 @@ func (e *Engine) FileOrUpdate(ctx context.Context, f investigation.Findings,
 // already stored for those fields; only identity and last-seen are meant to
 // move here.
 //
-// Before commenting, it checks whether the ticket has since been delegated
-// to an agent (e.g. Biome) — delegation marks the intake→delivery handoff,
-// so toad must stay hands-off and skip the comment, same as
+// Before commenting, it checks (via the caller-fetched status/statusErr)
+// whether the ticket has since been delegated to an agent (e.g. Biome) —
+// delegation marks the intake→delivery handoff, so toad must stay
+// hands-off and skip the comment, same as
 // issuetracker.CheckAssigneeGate's silent skip on the triggered/digest
 // path. The status check is best-effort: a fetch error is NOT fatal here —
 // unlike the assignee gate, this is a repeat OBSERVATION of an already-filed
 // ticket, so silently dropping the comment on a transient network blip
 // would lose that signal entirely; falling through to comment is the safer
 // default. index bookkeeping (LastSeenAt) still happens either way.
+//
+// Two more cases skip the comment but still bump last_seen: a canceled /
+// duplicate / won't-fix ticket (terminal but not completed — someone chose
+// not to fix it, so toad stays quiet), and a re-observation less than
+// reobserveCommentInterval after the indexed LastSeenAt (comment throttle).
 func (e *Engine) reobserve(ctx context.Context, existing *state.TicketIndexEntry,
-	f investigation.Findings, key, permalink string, src Source) (*FileResult, error) {
-	ref := &issuetracker.IssueRef{
-		Provider: "linear",
-		ID:       existing.IssueID,
-		URL:      existing.IssueURL,
-	}
+	f investigation.Findings, key, permalink string, src Source,
+	status *issuetracker.IssueStatus, statusErr error) (*FileResult, error) {
+	ref := indexRef(existing)
 
 	delegateName := ""
-	if status, err := e.tracker.GetIssueStatus(ctx, ref); err != nil {
+	if statusErr != nil {
 		slog.Warn("re-observation delegate check failed, proceeding with comment",
-			"issue", existing.IssueID, "error", err)
+			"issue", existing.IssueID, "error", statusErr)
 	} else if status != nil {
 		delegateName = status.DelegateName
 	}
 
-	if delegateName != "" {
+	now := e.now()
+	switch {
+	case delegateName != "":
 		slog.Info("ticket delegated to an agent, skipping re-observation comment",
 			"issue", existing.IssueID, "delegate", delegateName)
-	} else if err := e.tracker.PostComment(ctx, ref, reobserveComment(f, permalink)); err != nil {
-		return nil, fmt.Errorf("posting re-observation comment on %s: %w", existing.IssueID, err)
+	case statusErr == nil && status != nil && status.IsDone() && !status.IsCompleted():
+		slog.Info("ticket canceled, skipping re-observation comment",
+			"issue", existing.IssueID, "state", status.State)
+	case !existing.LastSeenAt.IsZero() && now.Sub(existing.LastSeenAt) < reobserveCommentInterval:
+		slog.Info("ticket re-observed within the last hour, skipping comment",
+			"issue", existing.IssueID, "last_seen", existing.LastSeenAt)
+	default:
+		if err := e.tracker.PostComment(ctx, ref, reobserveComment(f, permalink)); err != nil {
+			return nil, fmt.Errorf("posting re-observation comment on %s: %w", existing.IssueID, err)
+		}
 	}
 
 	if err := e.store.UpsertTicketIndex(&state.TicketIndexEntry{
@@ -227,7 +369,7 @@ func (e *Engine) reobserve(ctx context.Context, existing *state.TicketIndexEntry
 		IssueURL:    existing.IssueURL,
 		Source:      string(src),
 		CreatedAt:   existing.CreatedAt,
-		LastSeenAt:  time.Now(),
+		LastSeenAt:  now,
 	}); err != nil {
 		return nil, fmt.Errorf("bumping ticket index for %s: %w", key, err)
 	}
@@ -282,7 +424,7 @@ func (e *Engine) file(ctx context.Context, f investigation.Findings, key, invest
 		return nil, fmt.Errorf("tracker returned no issue ref for %s", key)
 	}
 
-	now := time.Now()
+	now := e.now()
 	if err := e.store.UpsertTicketIndex(&state.TicketIndexEntry{
 		ExternalKey:     key,
 		IssueID:         ref.ID,

@@ -187,10 +187,66 @@ agent:
   model: "{{ .Agent.Model }}"
   # append_system_prompt: ""   # Extra instructions for all agent runs
   # fallback_api_key_env: "ANTHROPIC_API_KEY"  # Env var to retry with when the CLI seat hits a usage/rate limit
-  # mcp_servers:                # MCP servers available during read-only investigations
+  # MCP servers available during read-only investigations. env/headers values
+  # may use ${VAR} (read from the daemon environment). An empty allowed_tools
+  # allows ALL tools, so start with [__discover__] (a name that never exists:
+  # the dashboard then lists the server's real tools) and replace it with the
+  # read-only tool names you approve.
+  # Credential setup: docs/runbooks/toad-mcp-credentials.md
+  # mcp_servers:
   #   sentry:
   #     url: "https://mcp.sentry.dev/mcp"
-  #     auth_token_env: "SENTRY_API_TOKEN"
+  #     headers:
+  #       Authorization: "Sentry-Bearer ${SENTRY_ACCESS_TOKEN}"
+  #     allowed_tools: [__discover__]
+  #   cloudwatch:
+  #     command: "uvx"
+  #     args: ["awslabs.cloudwatch-mcp-server@<pinned-version>"]
+  #     env:
+  #       AWS_REGION: "eu-west-1"
+  #     allowed_tools: [__discover__]
+  #   metabase:
+  #     command: "<chosen-server-command>"
+  #     args: ["<chosen-server-package>@<pinned-version>"]
+  #     env:
+  #       METABASE_URL: "https://metabase.example.com"
+  #       METABASE_API_KEY: "${METABASE_API_KEY}"
+  #       # HTTPS_PROXY: "http://localhost:1055"   # optional
+  #     allowed_tools: [__discover__]
+  #   posthog:
+  #     url: "https://mcp.posthog.com/mcp?readonly=true"
+  #     headers:
+  #       Authorization: "Bearer ${POSTHOG_API_KEY}"
+  #     allowed_tools: [__discover__]
+  # mcp_alert_channel: ""       # Channel NAME for MCP health alerts (empty = none)
+
+# ──────────────────────────────────────────────
+# Incident flow — alerts from allowlisted bots
+# ──────────────────────────────────────────────
+# incident:
+#   mode: "off"                 # off | shadow (post analysis only) | live (file tickets)
+#   channels:                   # keyed by channel NAME
+#     alerts-prod:
+#       team: "ENG"             # Linear team key/name (required)
+#       project: ""             # Optional Linear project
+#   model: "claude-fable-5-2"
+#   timeout_minutes: 15
+#   max_per_hour: 12
+#   owners:
+#     roster:                   # Required in live mode
+#       - email: "dev@example.com"   # Linear email
+#         git: ["dev@example.com"]   # git author emails/names
+#         # active: true
+#     bot_authors: []
+#     history_days: 365
+#     half_life_days: 90
+#     clear_share: 0.5
+#     min_weight: 1.0
+#     related_days: 180
+#   delegate:
+#     enabled: false
+#     agent: "Biome"
+#     min_confidence: 0.8
 
 # ──────────────────────────────────────────────
 # Logging

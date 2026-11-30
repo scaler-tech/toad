@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -25,6 +24,7 @@ import (
 	"github.com/scaler-tech/toad/internal/linearauth"
 	toadlog "github.com/scaler-tech/toad/internal/log"
 	toadmcp "github.com/scaler-tech/toad/internal/mcp"
+	"github.com/scaler-tech/toad/internal/mcphealth"
 	"github.com/scaler-tech/toad/internal/preflight"
 	"github.com/scaler-tech/toad/internal/responder"
 	"github.com/scaler-tech/toad/internal/ribbit"
@@ -222,7 +222,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	if toadHomeErr == nil {
 		readOnlyProvider = &agent.ReadDenyingProvider{
 			Provider:        agentProvider,
-			DeniedReadPaths: []string{toadHome},
+			DeniedReadPaths: deniedReadPaths(toadHome),
 		}
 	}
 
@@ -258,23 +258,50 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// requires its dir to already exist — safe here since state.OpenDB()
 	// above already created the toad home directory.
 	var mcpPath string
+	var mcpRendered map[string]agent.RenderedServer
+	var mcpInvalid map[string][]string
 	if toadHomeErr == nil {
-		if p, err := agent.WriteMCPConfig(toadHome, cfg.Agent.MCPServers); err != nil {
+		if p, rendered, invalid, err := agent.WriteMCPConfig(toadHome, cfg.Agent.MCPServers); err != nil {
 			slog.Warn("writing mcp config failed, investigations will run without mcp", "error", err)
 		} else {
-			mcpPath = p
+			mcpPath, mcpRendered, mcpInvalid = p, rendered, invalid
+		}
+	}
+	// MCP health monitor: probes exactly what the claude CLI receives
+	// (rendered entries), reports unrenderable servers as red, and alerts
+	// agent.mcp_alert_channel once per health transition. Started with the
+	// other background work below.
+	var mcpMonitor *mcphealth.Monitor
+	if len(cfg.Agent.MCPServers) > 0 {
+		allowedByServer := make(map[string][]string, len(cfg.Agent.MCPServers))
+		for name, s := range cfg.Agent.MCPServers {
+			allowedByServer[name] = s.AllowedTools
+		}
+		var alert func(string)
+		if ch := cfg.Agent.MCPAlertChannel; ch != "" {
+			alert = func(text string) {
+				if _, err := slackClient.PostToChannel(ch, text); err != nil {
+					slog.Warn("mcp health: posting alert failed", "error", err, "channel", ch)
+				}
+			}
+		}
+		mcpMonitor = mcphealth.NewMonitor(mcpRendered, allowedByServer, stateDB, mcphealth.DefaultInterval, alert)
+		mcpMonitor.SetInvalid(mcpInvalid)
+	}
+
+	for name, vars := range mcpInvalid {
+		slog.Warn("mcp server skipped: referenced environment variables are unset or empty",
+			"server", name, "missing_vars", vars)
+	}
+	for name, s := range cfg.Agent.MCPServers {
+		if _, bad := mcpInvalid[name]; !bad && len(s.AllowedTools) == 0 {
+			slog.Warn("mcp server has no allowed_tools: all tools allowed, including write tools", "server", name)
 		}
 	}
 
-	// Build the MCP tool allowlist dynamically from whatever servers are
-	// actually configured (rather than hardcoding "sentry") — every
-	// configured agent.mcp_servers entry gets its own mcp__<name>__*
-	// wildcard. Sorted for deterministic --allowedTools ordering.
-	allowedMCP := make([]string, 0, len(cfg.Agent.MCPServers))
-	for name := range cfg.Agent.MCPServers {
-		allowedMCP = append(allowedMCP, "mcp__"+name+"__*")
-	}
-	sort.Strings(allowedMCP)
+	// Exact per-tool allowlist (or a server-wide wildcard when allowed_tools
+	// is empty); servers with unset variables are excluded.
+	allowedMCP := agent.AllowedMCPToolNames(cfg.Agent.MCPServers, mcpInvalid)
 
 	// repoSync tracks the outcome of every repo sync attempt (this
 	// pre-investigation sync and the periodic background sync below) so the
@@ -298,6 +325,17 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		investigateSem:           investigateSem,
 		investigateTimeout:       time.Duration(cfg.Limits.TimeoutMinutes) * time.Minute,
 		resolveRequesterIdentity: resolveRequesterIdentity(slackClient),
+		dataSources:              newDataSources(cfg.Agent.MCPServers, mcpMonitor),
+		incident:                 cfg.Incident,
+	}
+	if cfg.Incident.Mode != "off" {
+		deps.ownerPicker = newIncidentOwnerPicker(cfg.Incident.Owners, tracker, stateDB)
+		deps.incidentLimit = newRateLimiter(cfg.Incident.MaxPerHour, time.Now)
+		// Incident investigations get their own single slot (not
+		// investigateSem): one incident at a time, never queued behind or
+		// starving triggered/digest investigations.
+		deps.incidentSem = make(chan struct{}, 1)
+		deps.incidentMemory = newIncidentMemory(time.Now)
 	}
 
 	// 9. Initialize MCP server if enabled (started after context is created below)
@@ -339,7 +377,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 				slackClient.ReplyInThread(channel, threadTS, text)
 			},
 			Investigate: func(ctx context.Context, opp digest.Opportunity, msg digest.Message, tickets []digest.TicketContext) (*investigation.Findings, error) {
-				return investigateFromDigest(ctx, resolver, investRunner, investigateSem, stateDB, cfg.Digest.InvestigateTimeoutSecs, opp, msg, tickets, cfg.Intake.BotAllowlist)
+				return investigateFromDigest(ctx, resolver, investRunner, investigateSem, stateDB, cfg.Digest.InvestigateTimeoutSecs, opp, msg, tickets, cfg.Intake.BotAllowlist, deps.dataSources)
 			},
 			React: func(channel, timestamp, emoji string) {
 				slackClient.React(channel, timestamp, emoji)
@@ -405,8 +443,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		"triggers", fmt.Sprintf("keywords=%v", cfg.Slack.Triggers.Keywords),
 	)
 
-	// bgWg tracks the six background goroutines below (MCP server, repo
-	// sync, digest engine's Run + ResumeInvestigations, the Linear agent
+	// bgWg tracks the background goroutines below (MCP server, MCP health
+	// monitor, repo sync, digest engine's Run + ResumeInvestigations, the Linear agent
 	// poller, and the outcome poller). Important fix (I6): these were all
 	// bare goroutines with nothing waiting on them before shutdown closed
 	// stateDB, so any of them still mid-write when the DB closed could error
@@ -429,6 +467,15 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			if err := mcpSrv.Start(ctx); err != nil {
 				slog.Error("MCP server error", "error", err)
 			}
+		}()
+	}
+
+	// Start the MCP health monitor (probe now, then every 15 minutes).
+	if mcpMonitor != nil {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			mcpMonitor.Run(ctx)
 		}()
 	}
 

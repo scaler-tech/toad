@@ -870,7 +870,7 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 			nodes {
 				id
 				state { name type }
-				assignee { displayName }
+				assignee { displayName email }
 				delegate { id name displayName }
 				updatedAt
 			}
@@ -899,6 +899,7 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 				} `json:"state"`
 				Assignee *struct {
 					DisplayName string `json:"displayName"`
+					Email       string `json:"email"`
 				} `json:"assignee"`
 				Delegate *struct {
 					ID          string `json:"id"`
@@ -926,6 +927,7 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 	}
 	if node.Assignee != nil {
 		status.AssigneeName = node.Assignee.DisplayName
+		status.AssigneeEmail = node.Assignee.Email
 	}
 	if node.Delegate != nil {
 		status.DelegateName = node.Delegate.DisplayName
@@ -934,6 +936,49 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 		}
 	}
 	return status, nil
+}
+
+// SearchIssues runs Linear's full-text issue search.
+func (lt *LinearTracker) SearchIssues(ctx context.Context, term string, limit int) ([]IssueSummary, error) {
+	if !lt.hasCredentials() {
+		return nil, nil
+	}
+	query := `query SearchIssues($term: String!, $first: Int) {
+		searchIssues(term: $term, first: $first) {
+			nodes { identifier title updatedAt assignee { email } }
+		}
+	}`
+	data, err := lt.doGraphQL(ctx, query, map[string]any{"term": term, "first": limit})
+	if err != nil {
+		return nil, fmt.Errorf("searching issues: %w", err)
+	}
+	var result struct {
+		SearchIssues struct {
+			Nodes []struct {
+				Identifier string `json:"identifier"`
+				Title      string `json:"title"`
+				UpdatedAt  string `json:"updatedAt"`
+				Assignee   *struct {
+					Email string `json:"email"`
+				} `json:"assignee"`
+			} `json:"nodes"`
+		} `json:"searchIssues"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("parsing issue search: %w", err)
+	}
+	out := make([]IssueSummary, 0, len(result.SearchIssues.Nodes))
+	for _, n := range result.SearchIssues.Nodes {
+		s := IssueSummary{Identifier: n.Identifier, Title: n.Title}
+		if t, err := time.Parse(time.RFC3339, n.UpdatedAt); err == nil {
+			s.UpdatedAt = t
+		}
+		if n.Assignee != nil {
+			s.AssigneeEmail = n.Assignee.Email
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 // PostComment posts a comment on a Linear issue.

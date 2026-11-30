@@ -62,6 +62,20 @@ func handleMessage(
 		return
 	}
 
+	// INCIDENT: a top-level alert from an allowlisted monitoring bot in a
+	// configured incident channel skips triage and enters the incident flow
+	// (cmd/incidentflow.go). Checked before the trigger and digest paths so
+	// the alert is handled exactly once (a keyword in alert text must not
+	// also trigger a ribbit, and digest must not propose a second ticket).
+	// Human messages and bot thread replies keep the routing below. Already
+	// in a per-message goroutine; runInvestigation bounds the slow part with
+	// investigateSem.
+	if ch, ok := incidentRoute(msg, channelName, botAllowlist, deps.incident); ok {
+		slog.Info("handler: incident alert", "channel", channelName, "bot_id", msg.BotID)
+		handleIncident(ctx, msg, ch, slackClient, deps, channelName)
+		return
+	}
+
 	// EXPLICIT TRIGGER: @toad mention or keyword trigger
 	if msg.IsMention || msg.IsTriggered {
 		slog.Debug("handler: triggered path", "mention", msg.IsMention, "triggered", msg.IsTriggered, "channel", channelName)

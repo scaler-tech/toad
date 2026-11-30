@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/scaler-tech/toad/internal/config"
+	"github.com/scaler-tech/toad/internal/mcphealth"
 	"github.com/scaler-tech/toad/internal/state"
 )
 
@@ -575,5 +576,43 @@ func TestSyncWarningFor(t *testing.T) {
 	}
 	if got := syncWarningFor(map[string]state.RepoSyncStatus{"ok": {LastSyncAt: now}}); got != nil {
 		t.Errorf("expected nil when nothing has an error, got %+v", got)
+	}
+}
+
+func TestStatus_RendersMCPHealth(t *testing.T) {
+	db := newTestDB(t)
+	checked := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	results := []mcphealth.Result{
+		{Name: "metabase", OK: false, Detail: "HTTP 401: unauthorized", CheckedAt: checked},
+		{Name: "sentry", OK: true, Tools: []string{"get_issue"}, CheckedAt: checked},
+	}
+	data, err := json.Marshal(results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSetting(mcphealth.SettingKey, string(data)); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+
+	handler := apiDataHandler(db, nil)
+	rec := httptest.NewRecorder()
+	handler(rec, httptest.NewRequest("GET", "/api/data", nil))
+
+	var resp apiResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v, body=%s", err, rec.Body.String())
+	}
+	if len(resp.MCPHealth) != 2 {
+		t.Fatalf("expected 2 mcp_health rows, got %+v", resp.MCPHealth)
+	}
+	got := resp.MCPHealth[0]
+	if got.Name != "metabase" || got.OK || got.Detail != "HTTP 401: unauthorized" || got.CheckedAt != checked.Unix() {
+		t.Errorf("failing row = %+v", got)
+	}
+	if tools := resp.MCPHealth[1].Tools; len(tools) != 1 || tools[0] != "get_issue" {
+		t.Errorf("sentry tools = %v, want [get_issue]", tools)
+	}
+	if !resp.MCPHealth[1].OK {
+		t.Errorf("sentry row should be ok: %+v", resp.MCPHealth[1])
 	}
 }

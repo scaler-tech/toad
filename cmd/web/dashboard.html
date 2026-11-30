@@ -349,6 +349,11 @@
     </div>
 
     <div class="card" style="margin-bottom:16px">
+      <h3>MCP data sources <span class="subnote" style="text-transform:none;letter-spacing:0">— health probes run by the daemon every 15 minutes</span></h3>
+      <div id="sys-mcp-health"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
       <h3>Channels <span class="subnote" style="text-transform:none;letter-spacing:0" id="ch-summary"></span></h3>
       <input type="text" id="ch-filter" class="ch-filter" placeholder="Filter channels…" autocomplete="off">
       <div id="ch-list" class="ch-list"></div>
@@ -861,6 +866,22 @@
       confHTML = `<p class="subnote">No configuration loaded.</p>`;
     }
     $("#sys-config").innerHTML = confHTML;
+
+    // MCP data sources — one row per configured server (d.mcp_health is
+    // absent until the daemon's health monitor finishes its first round).
+    const mh = d.mcp_health||[];
+    $("#sys-mcp-health").innerHTML = mh.length
+      ? mh.map(h=>{
+          const st = h.ok
+            ? `<span class="state ok">✓ healthy · ${num(h.tool_count)} tools</span>`
+            : `<span class="state bad">✕ unhealthy</span>`;
+          const checked = h.checked_at ? `<span class="subnote">checked ${relTimeAgo(h.checked_at, sysNow)}</span>` : "";
+          return `<div class="kv"><span class="mono">${esc(h.name)}</span>${st}</div>
+            ${h.ok ? "" : `<div class="kv"><span></span><span class="val-mono">${esc(h.detail||"-")}</span></div>`}
+            ${(h.tools&&h.tools.length)?`<div class="kv"><span>tools</span><span class="val-mono" style="white-space:normal;overflow-wrap:anywhere;text-align:right">${h.tools.map(esc).join(", ")}</span></div>`:""}
+            <div class="kv"><span></span>${checked}</div>`;
+        }).join("")
+      : `<p class="subnote">No MCP health data yet (no MCP servers configured, or the daemon has not finished its first probe).</p>`;
 
     renderChannels(d);
   }

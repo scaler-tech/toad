@@ -12,6 +12,13 @@ import (
 // the ticket back to its Slack thread, any corroborating Sentry issues, and
 // the investigation record that produced it.
 //
+// After the root cause come the proposed solution, impact, and owner
+// sections; a regression (f.PreviousIssueURL set) adds a "Regression of
+// <url>." line under Problem. When there is both a proposed solution and
+// file evidence, a Linear collapsible "Agent notes" block (+++ … +++) at the
+// very end lists them for a coding agent (Biome) without crowding the
+// human-readable part.
+//
 // Sections with no content (e.g. no non-goals) are omitted entirely rather
 // than rendered with an empty body under a bare header.
 func ComposeBody(f investigation.Findings, slackPermalink, investigationID string) string {
@@ -21,11 +28,22 @@ func ComposeBody(f investigation.Findings, slackPermalink, investigationID strin
 		b.WriteString("**Repo:** " + f.Repo + "\n")
 	}
 
-	writeTextSection(&b, "Problem", f.Problem)
+	writeTextSection(&b, "Problem", composeProblem(f))
 	writeTextSection(&b, "Root cause (hypothesis)", composeRootCause(f))
+	writeTextSection(&b, "Proposed solution", f.ProposedSolution)
+	writeTextSection(&b, "Impact", f.Impact)
+	writeTextSection(&b, "Owner", f.OwnerNote)
 	writeListSection(&b, "Scope", f.Scope, "- ")
 	writeListSection(&b, "Non-goals", f.NonGoals, "- ")
 	writeListSection(&b, "Acceptance criteria", f.AcceptanceCriteria, "- [ ] ")
+
+	if len(f.UnavailableSources) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("_Data sources unavailable during this investigation: " +
+			strings.Join(f.UnavailableSources, ", ") + "._\n")
+	}
 
 	if footer := composeFooter(f, slackPermalink, investigationID); footer != "" {
 		if b.Len() > 0 {
@@ -35,7 +53,59 @@ func ComposeBody(f investigation.Findings, slackPermalink, investigationID strin
 		b.WriteString(footer)
 	}
 
+	if notes := composeAgentNotes(f); notes != "" {
+		body := strings.TrimRight(b.String(), "\n")
+		if body != "" {
+			body += "\n\n"
+		}
+		return body + notes
+	}
+
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// composeProblem renders the problem statement, followed by a
+// "Regression of <url>." line when this ticket re-files a problem whose
+// previous ticket was already done.
+func composeProblem(f investigation.Findings) string {
+	problem := strings.TrimSpace(f.Problem)
+	prev := strings.TrimSpace(f.PreviousIssueURL)
+	if prev == "" {
+		return problem
+	}
+	line := "Regression of " + prev + "."
+	if problem == "" {
+		return line
+	}
+	return problem + "\n\n" + line
+}
+
+// composeAgentNotes renders the Linear collapsible "Agent notes" block for
+// a coding agent: the file evidence refs and the proposed solution steps.
+// It returns "" unless there is both a proposed solution and at least one
+// file evidence ref.
+func composeAgentNotes(f investigation.Findings) string {
+	solution := strings.TrimSpace(f.ProposedSolution)
+	if solution == "" {
+		return ""
+	}
+	var files []string
+	for _, e := range f.Evidence {
+		if e.Kind == "file" && strings.TrimSpace(e.Ref) != "" {
+			files = append(files, evidenceBullet(e))
+		}
+	}
+	if len(files) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("+++ Agent notes\n\n")
+	b.WriteString("Evidence files:\n")
+	b.WriteString(strings.Join(files, "\n"))
+	b.WriteString("\n\nProposed solution steps:\n")
+	b.WriteString(solution)
+	b.WriteString("\n\n+++")
+	return b.String()
 }
 
 // composeRootCause combines the free-text hypothesis with its supporting

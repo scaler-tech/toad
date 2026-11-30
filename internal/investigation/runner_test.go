@@ -259,3 +259,76 @@ func TestRun_AgentFailureWrapsError(t *testing.T) {
 		t.Errorf("expected error message to describe the failure point, got %q", err.Error())
 	}
 }
+
+func TestPrompt_ListsDataSources(t *testing.T) {
+	p := buildPrompt(Request{Text: "x", DataSources: []DataSource{{"sentry", "errors and traces"}, {"posthog", "product analytics"}}})
+	for _, want := range []string{"<data_sources>", "sentry", "errors and traces", "posthog", "product analytics"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt missing %q", want)
+		}
+	}
+	if strings.Contains(buildPrompt(Request{Text: "x"}), "<data_sources>") {
+		t.Error("data_sources block should be omitted when empty")
+	}
+}
+
+func TestPrompt_UnavailableCaveat(t *testing.T) {
+	p := buildPrompt(Request{Text: "x", Unavailable: []string{"metabase"}})
+	if !strings.Contains(p, "metabase data source was unavailable") || !strings.Contains(p, `"reasoning"`) {
+		t.Error("expected unavailable caveat naming metabase and reasoning")
+	}
+}
+
+// TestPrompt_UnavailableCaveatSoftened: an unavailable source is stated, but
+// confidence drops only when that source would have mattered.
+func TestPrompt_UnavailableCaveatSoftened(t *testing.T) {
+	p := buildPrompt(Request{Text: "x", Unavailable: []string{"metabase"}})
+	if !strings.Contains(p, "lower confidence only if that source would have been relevant to this investigation") {
+		t.Errorf("unavailable rule not softened:\n%s", p)
+	}
+	if strings.Contains(p, "lower confidence accordingly") {
+		t.Error("old unconditional lower-confidence wording still present")
+	}
+}
+
+// TestPrompt_SentryRuleOmittedWhenSentryUnavailable: the "use the sentry MCP
+// tools BEFORE concluding" rule must not order the model to use a server
+// that is down.
+func TestPrompt_SentryRuleOmittedWhenSentryUnavailable(t *testing.T) {
+	refs := []string{"BILLING-42"}
+	if p := buildPrompt(Request{Text: "x", SentryRefs: refs, Unavailable: []string{"metabase"}}); !strings.Contains(p, "sentry MCP tools") {
+		t.Error("sentry rule must stay when only another source is unavailable")
+	}
+	p := buildPrompt(Request{Text: "x", SentryRefs: refs, Unavailable: []string{"sentry"}})
+	if strings.Contains(p, "sentry MCP tools") {
+		t.Errorf("sentry rule emitted while sentry is unavailable:\n%s", p)
+	}
+	if !strings.Contains(p, "sentry data source was unavailable") {
+		t.Error("unavailable caveat for sentry missing")
+	}
+}
+
+func TestPrompt_DataRule(t *testing.T) {
+	p := buildPrompt(Request{Text: "x"})
+	if !strings.Contains(p, "Never copy raw rows, names, emails or other personal data into your findings; cite counts, IDs and query shapes instead.") {
+		t.Error("data rule missing")
+	}
+}
+
+func TestRunner_RequestModelOverride(t *testing.T) {
+	mock := &agent.MockProvider{RunResult: &agent.RunResult{Result: validFindingsJSON()}}
+	r := NewRunner(mock, "claude-x", "", nil, nil, nil)
+
+	if _, err := r.Run(context.Background(), Request{Text: "x", Repo: testRepo(), Model: "claude-fable-5-2", Incident: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.LastRunOpts().Model; got != "claude-fable-5-2" {
+		t.Errorf("override: got model %q", got)
+	}
+	if _, err := r.Run(context.Background(), Request{Text: "x", Repo: testRepo()}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.LastRunOpts().Model; got != "claude-x" {
+		t.Errorf("default: got model %q", got)
+	}
+}

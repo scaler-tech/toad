@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/scaler-tech/toad/internal/digest"
 	"github.com/scaler-tech/toad/internal/investigation"
 	"github.com/scaler-tech/toad/internal/issuetracker"
+	"github.com/scaler-tech/toad/internal/mcphealth"
+	"github.com/scaler-tech/toad/internal/owner"
 	"github.com/scaler-tech/toad/internal/responder"
 	islack "github.com/scaler-tech/toad/internal/slack"
 	"github.com/scaler-tech/toad/internal/state"
@@ -199,6 +202,68 @@ type flowDeps struct {
 	// workspace grew to several repos (digest investigations already had a
 	// configurable 10m via digest.investigate_timeout_secs).
 	investigateTimeout time.Duration
+
+	// dataSources reports the usable MCP data sources and the configured but
+	// unhealthy server names for an investigation prompt. May be nil.
+	dataSources func() ([]investigation.DataSource, []string)
+
+	// incident is the incident-flow config (cmd/incidentflow.go). Mode "off"
+	// (the zero-config default) disables incident routing entirely.
+	incident config.IncidentConfig
+	// ownerPicker resolves an incident ticket's owner. nil when the incident
+	// flow is off; runIncident then files unassigned.
+	ownerPicker interface {
+		Pick(context.Context, owner.Input) owner.Decision
+	}
+	// incidentLimit caps incident investigations per hour. nil = unlimited.
+	incidentLimit *rateLimiter
+	// incidentSem bounds concurrent incident investigations (capacity 1,
+	// built in root.go when the incident flow is on). It is separate from
+	// investigateSem so an incident never waits behind — or starves —
+	// triggered and digest investigations. nil = unbounded.
+	incidentSem chan struct{}
+	// incidentMemory remembers recently handled alerts (shadow analyses and
+	// non-Sentry live filings) so repeats are not re-investigated. nil =
+	// remember nothing.
+	incidentMemory *incidentMemory
+}
+
+// sources is the nil-safe accessor for dataSources.
+func (d flowDeps) sources() ([]investigation.DataSource, []string) {
+	if d.dataSources == nil {
+		return nil, nil
+	}
+	return d.dataSources()
+}
+
+// newDataSources builds the flowDeps.dataSources func: configured servers in
+// sorted name order; unhealthy ones are Unavailable, the rest (healthy or not
+// yet probed) are DataSources. A nil monitor yields nil, nil.
+func newDataSources(servers map[string]config.MCPServerConfig, mon *mcphealth.Monitor) func() ([]investigation.DataSource, []string) {
+	return func() ([]investigation.DataSource, []string) {
+		if mon == nil {
+			return nil, nil
+		}
+		return splitDataSources(servers, mon.Healthy())
+	}
+}
+
+func splitDataSources(servers map[string]config.MCPServerConfig, healthy map[string]bool) ([]investigation.DataSource, []string) {
+	names := make([]string, 0, len(servers))
+	for n := range servers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var ds []investigation.DataSource
+	var un []string
+	for _, n := range names {
+		if ok, probed := healthy[n]; probed && !ok {
+			un = append(un, n)
+			continue
+		}
+		ds = append(ds, investigation.DataSource{Name: n, Hint: servers[n].Hint})
+	}
+	return ds, un
 }
 
 // staleCaveat is appended to Findings.Reasoning when the repo sync failed
@@ -215,19 +280,26 @@ const staleCaveat = "\n\n_note: repo sync failed before this investigation; line
 // returned Findings.RepoSyncFailed (set by Runner.Run itself) rather than
 // smuggled back through ctx — see investigation.Findings' doc comment on
 // that field.
+// It also copies req.Unavailable onto Findings.UnavailableSources so every
+// flow's ticket body notes the data sources the investigation could not use.
+//
+// A nil investigateSem means unbounded (no slot is acquired).
 func runInvestigation(ctx context.Context, investRunner *investigation.Runner, investigateSem chan struct{},
 	req investigation.Request) (*investigation.Findings, error) {
-	select {
-	case investigateSem <- struct{}{}:
-		defer func() { <-investigateSem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if investigateSem != nil {
+		select {
+		case investigateSem <- struct{}{}:
+			defer func() { <-investigateSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 
 	findings, err := investRunner.Run(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	findings.UnavailableSources = req.Unavailable
 	if findings.RepoSyncFailed {
 		findings.Reasoning = strings.TrimRight(findings.Reasoning, "\n") + staleCaveat
 	}
@@ -786,6 +858,7 @@ func runTriggeredInvestigation(
 		Repo:          repo,
 		Timeout:       deps.investigateTimeout,
 	}
+	req.DataSources, req.Unavailable = deps.sources()
 
 	findings, err := runInvestigation(ctx, deps.investRunner, deps.investigateSem, req)
 	if err != nil {
@@ -960,6 +1033,7 @@ func runTicketRequest(
 			Repo:          repo,
 			Timeout:       deps.investigateTimeout,
 		}
+		req.DataSources, req.Unavailable = deps.sources()
 
 		f, err := runInvestigation(ctx, deps.investRunner, deps.investigateSem, req)
 		if err != nil {
@@ -1545,6 +1619,7 @@ func investigateFromDigest(
 	msg digest.Message,
 	tickets []digest.TicketContext,
 	botAllowlist []string,
+	dataSources func() ([]investigation.DataSource, []string),
 ) (*investigation.Findings, error) {
 	repo := resolver.Resolve(opp.Repo, opp.FilesHint)
 	if repo == nil {
@@ -1579,6 +1654,9 @@ func investigateFromDigest(
 		TicketContext: buildDigestTicketContextBlock(tickets),
 		Repo:          repo,
 		Timeout:       timeout,
+	}
+	if dataSources != nil {
+		req.DataSources, req.Unavailable = dataSources()
 	}
 	findings, err := runInvestigation(ctx, investRunner, investigateSem, req)
 	if err != nil {

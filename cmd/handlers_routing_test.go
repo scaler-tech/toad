@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/scaler-tech/toad/internal/config"
+	islack "github.com/scaler-tech/toad/internal/slack"
 	"github.com/scaler-tech/toad/internal/state"
 	"github.com/scaler-tech/toad/internal/triage"
 )
@@ -71,5 +73,50 @@ func TestHasPriorThreadState(t *testing.T) {
 	}
 	if hasPriorThreadState(db, "t3") {
 		t.Error("an investigation record older than priorThreadStateWindow must not count as prior state")
+	}
+}
+
+var routingIncidentCfg = config.IncidentConfig{
+	Mode:     "live",
+	Channels: map[string]config.IncidentChannel{"incidents": {Team: "OPS"}},
+}
+
+var routingAllowlist = []string{"B_SENTRY"}
+
+func TestRouting_BotAlertInIncidentChannelGoesToIncident(t *testing.T) {
+	msg := &islack.IncomingMessage{Timestamp: "1.1", IsBot: true, BotID: "B_SENTRY", Text: "alert"}
+	ch, ok := incidentRoute(msg, "incidents", routingAllowlist, routingIncidentCfg)
+	if !ok || ch.Team != "OPS" {
+		t.Fatalf("expected incident route to OPS, got %+v, %v", ch, ok)
+	}
+	if _, ok := incidentRoute(msg, "general", routingAllowlist, routingIncidentCfg); ok {
+		t.Error("non-incident channel must not route to incident")
+	}
+	other := &islack.IncomingMessage{Timestamp: "1.1", IsBot: true, BotID: "B_OTHER"}
+	if _, ok := incidentRoute(other, "incidents", routingAllowlist, routingIncidentCfg); ok {
+		t.Error("non-allowlisted bot must not route to incident")
+	}
+}
+
+func TestRouting_HumanInIncidentChannelNotIncident(t *testing.T) {
+	msg := &islack.IncomingMessage{Timestamp: "1.1", User: "U1", Text: "is prod down?", IsMention: true}
+	if _, ok := incidentRoute(msg, "incidents", routingAllowlist, routingIncidentCfg); ok {
+		t.Error("human message must not route to incident")
+	}
+}
+
+func TestRouting_BotThreadReplyNotIncident(t *testing.T) {
+	msg := &islack.IncomingMessage{Timestamp: "1.2", ThreadTimestamp: "1.1", IsBot: true, BotID: "B_SENTRY"}
+	if _, ok := incidentRoute(msg, "incidents", routingAllowlist, routingIncidentCfg); ok {
+		t.Error("bot thread reply must not route to incident")
+	}
+}
+
+func TestRouting_ModeOffUsesBotIntake(t *testing.T) {
+	off := routingIncidentCfg
+	off.Mode = "off"
+	msg := &islack.IncomingMessage{Timestamp: "1.1", IsBot: true, BotID: "B_SENTRY"}
+	if _, ok := incidentRoute(msg, "incidents", routingAllowlist, off); ok {
+		t.Error("mode off must keep today's bot-intake routing")
 	}
 }

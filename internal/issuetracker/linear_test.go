@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/scaler-tech/toad/internal/config"
 )
@@ -2100,5 +2101,90 @@ func TestUpdateIssue_FailureSurfaces(t *testing.T) {
 	lt.graphqlURL = srv.URL
 	if err := lt.UpdateIssue(context.Background(), &IssueRef{ID: "PLF-9", InternalID: "u"}, UpdateIssueOpts{Title: "x"}); err == nil {
 		t.Fatal("success=false must surface as an error")
+	}
+}
+
+// TestLinear_IssueStatusAssigneeEmail confirms GetIssueStatus requests the
+// assignee's email and surfaces it on IssueStatus.AssigneeEmail.
+func TestLinear_IssueStatusAssigneeEmail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Query string `json:"query"`
+		}
+		json.NewDecoder(r.Body).Decode(&payload)
+		if !strings.Contains(payload.Query, "assignee { displayName email }") {
+			t.Errorf("status query does not select assignee email: %s", payload.Query)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"issues": map[string]any{
+					"nodes": []map[string]any{
+						{
+							"id":        "uuid-9",
+							"state":     map[string]any{"name": "Todo", "type": "unstarted"},
+							"assignee":  map[string]any{"displayName": "Jane Doe", "email": "jane@example.com"},
+							"updatedAt": "2026-03-01T12:00:00Z",
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	lt := &LinearTracker{
+		apiToken:   "token",
+		httpClient: &http.Client{Transport: &rewriteTransport{url: srv.URL}},
+	}
+
+	status, err := lt.GetIssueStatus(context.Background(), &IssueRef{ID: "PLF-9"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if status == nil {
+		t.Fatal("expected non-nil status")
+	}
+	if status.AssigneeEmail != "jane@example.com" {
+		t.Errorf("AssigneeEmail = %q, want jane@example.com", status.AssigneeEmail)
+	}
+	if status.AssigneeName != "Jane Doe" {
+		t.Errorf("AssigneeName = %q, want Jane Doe", status.AssigneeName)
+	}
+}
+
+func TestLinear_SearchIssues(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"searchIssues": map[string]any{
+					"nodes": []map[string]any{
+						{"identifier": "INT-1", "title": "Export broken", "updatedAt": "2026-03-01T12:00:00Z", "assignee": map[string]any{"email": "a@x.com"}},
+						{"identifier": "INT-2", "title": "Unassigned", "updatedAt": "2026-03-02T12:00:00Z", "assignee": nil},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	lt := &LinearTracker{
+		apiToken:   "token",
+		httpClient: &http.Client{Transport: &rewriteTransport{url: srv.URL}},
+	}
+	got, err := lt.SearchIssues(context.Background(), "export.py", 10)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d results, want 2", len(got))
+	}
+	if got[0].Identifier != "INT-1" || got[0].AssigneeEmail != "a@x.com" || got[0].Title != "Export broken" {
+		t.Errorf("unexpected first result: %+v", got[0])
+	}
+	if !got[0].UpdatedAt.Equal(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)) {
+		t.Errorf("UpdatedAt = %v", got[0].UpdatedAt)
+	}
+	if got[1].AssigneeEmail != "" {
+		t.Errorf("expected empty assignee, got %q", got[1].AssigneeEmail)
 	}
 }

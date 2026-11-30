@@ -278,6 +278,8 @@ func TestFileOrUpdate_Idempotent(t *testing.T) {
 	tracker := &fakeTracker{nextID: "TOAD-7"}
 	store := newFakeStore()
 	e := New(tracker, store, config.TicketConfig{}, fixedPermalink("https://slack.example.com/thread"))
+	clock := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return clock }
 
 	f := investigation.Findings{
 		Problem:        "Export fails for empty accounts.",
@@ -296,6 +298,8 @@ func TestFileOrUpdate_Idempotent(t *testing.T) {
 		t.Fatalf("after first call: CreateIssue calls = %d, want 1", len(tracker.createCalls))
 	}
 
+	// Past the 1h re-observation comment throttle.
+	clock = clock.Add(2 * time.Hour)
 	second, err := e.FileOrUpdate(context.Background(), f, "C123", "1722.0001", "inv-2", SourceDigest)
 	if err != nil {
 		t.Fatalf("second FileOrUpdate() error = %v", err)
@@ -351,8 +355,8 @@ func TestFileOrUpdate_ReobserveDelegatedSkipsComment(t *testing.T) {
 		IssueID:     "TOAD-EXISTING",
 		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
 		Source:      string(SourceAuto),
-		CreatedAt:   time.Now().Add(-time.Hour),
-		LastSeenAt:  time.Now().Add(-time.Hour),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour),
 	}
 	if err := store.UpsertTicketIndex(seeded); err != nil {
 		t.Fatalf("seeding ticket index: %v", err)
@@ -410,8 +414,8 @@ func TestFileOrUpdate_ReobserveStatusFetchErrorStillComments(t *testing.T) {
 		IssueID:     "TOAD-EXISTING",
 		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
 		Source:      string(SourceAuto),
-		CreatedAt:   time.Now(),
-		LastSeenAt:  time.Now(),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour),
 	}
 	if err := store.UpsertTicketIndex(seeded); err != nil {
 		t.Fatalf("seeding ticket index: %v", err)
@@ -450,8 +454,8 @@ func TestFileOrUpdate_ReobserveNonDelegatedStillComments(t *testing.T) {
 		IssueID:     "TOAD-EXISTING",
 		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
 		Source:      string(SourceAuto),
-		CreatedAt:   time.Now(),
-		LastSeenAt:  time.Now(),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour),
 	}
 	if err := store.UpsertTicketIndex(seeded); err != nil {
 		t.Fatalf("seeding ticket index: %v", err)
@@ -519,8 +523,10 @@ func TestFileOrUpdate_ConcurrentSameKeySerializes(t *testing.T) {
 	if existedCount != 1 {
 		t.Errorf("results with AlreadyExisted=true = %d, want exactly 1 (one winner creates, one loser comments)", existedCount)
 	}
-	if len(tracker.commentCalls) != 1 {
-		t.Errorf("PostComment calls = %d, want exactly 1 (the loser's re-observation)", len(tracker.commentCalls))
+	// The loser re-observes within the same hour, so the 1h comment
+	// throttle suppresses its comment.
+	if len(tracker.commentCalls) != 0 {
+		t.Errorf("PostComment calls = %d, want 0 (loser's re-observation is throttled)", len(tracker.commentCalls))
 	}
 }
 
@@ -633,8 +639,8 @@ func TestFileOrUpdate_ReobserveHitPostCommentErrorPropagates(t *testing.T) {
 		IssueID:     "TOAD-EXISTING",
 		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
 		Source:      string(SourceAuto),
-		CreatedAt:   time.Now(),
-		LastSeenAt:  time.Now(),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour),
 	}
 	if err := store.UpsertTicketIndex(seeded); err != nil {
 		t.Fatalf("seeding ticket index: %v", err)
@@ -772,5 +778,393 @@ func TestFileOrUpdate_PassesResolvedAssignees(t *testing.T) {
 		if created.Assignees[i] != w {
 			t.Errorf("Assignees[%d] = %q, want %q", i, created.Assignees[i], w)
 		}
+	}
+}
+
+func seedIndex(t *testing.T, store *fakeStore, issueID string) *state.TicketIndexEntry {
+	t.Helper()
+	const key = "sentry:42"
+	seeded := &state.TicketIndexEntry{
+		ExternalKey: key,
+		IssueID:     issueID,
+		IssueURL:    "https://linear.app/toad/issue/" + issueID,
+		Source:      string(SourceAuto),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour),
+	}
+	if err := store.UpsertTicketIndex(seeded); err != nil {
+		t.Fatalf("seeding ticket index: %v", err)
+	}
+	return seeded
+}
+
+// TestFileOrUpdate_DoneTicketFilesRegression: a Sentry issue whose ticket is
+// already completed fires again — toad files a NEW ticket that links the old
+// one, and the index key now points at the new ticket.
+func TestFileOrUpdate_DoneTicketFilesRegression(t *testing.T) {
+	tracker := &fakeTracker{
+		nextID: "TOAD-50",
+		status: &issuetracker.IssueStatus{State: "Shipped", StateType: "completed"},
+	}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seedIndex(t, store, "TOAD-3")
+
+	f := investigation.Findings{
+		Problem:        "Checkout throws a TypeError again.",
+		SentryIssueIDs: []string{"42"},
+	}
+
+	result, err := e.FileOrUpdate(context.Background(), f, "C123", "1722.0001", "inv-7", SourceAuto)
+	if err != nil {
+		t.Fatalf("FileOrUpdate() error = %v", err)
+	}
+	if result.AlreadyExisted {
+		t.Error("AlreadyExisted = true, want false (a regression files a new ticket)")
+	}
+	if result.Ref == nil || result.Ref.ID != "TOAD-50" {
+		t.Errorf("Ref = %+v, want new ticket TOAD-50", result.Ref)
+	}
+	if len(tracker.createCalls) != 1 {
+		t.Fatalf("CreateIssue calls = %d, want 1", len(tracker.createCalls))
+	}
+	if body := tracker.createCalls[0].Description; !strings.Contains(body, "Regression of https://linear.app/toad/issue/TOAD-3.") {
+		t.Errorf("new ticket body missing regression link:\n%s", body)
+	}
+	if len(tracker.commentCalls) != 0 {
+		t.Errorf("PostComment calls = %d, want 0 (no comment on the done ticket)", len(tracker.commentCalls))
+	}
+
+	entry, err := store.GetTicketIndex("sentry:42")
+	if err != nil {
+		t.Fatalf("GetTicketIndex() error = %v", err)
+	}
+	if entry.IssueID != "TOAD-50" || entry.IssueURL != "https://linear.app/toad/issue/TOAD-50" {
+		t.Errorf("index entry = %+v, want it pointing at TOAD-50", entry)
+	}
+	if entry.InvestigationID != "inv-7" {
+		t.Errorf("index InvestigationID = %q, want inv-7", entry.InvestigationID)
+	}
+}
+
+// TestFileOrUpdate_OpenTicketStillReobserves: an open (non-done) indexed
+// ticket keeps today's behavior — comment + bump, no new ticket.
+func TestFileOrUpdate_OpenTicketStillReobserves(t *testing.T) {
+	tracker := &fakeTracker{
+		nextID: "TOAD-50",
+		status: &issuetracker.IssueStatus{State: "In Progress", StateType: "started"},
+	}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seedIndex(t, store, "TOAD-3")
+
+	f := investigation.Findings{Problem: "Again.", SentryIssueIDs: []string{"42"}, Reasoning: "Seen again."}
+
+	result, err := e.FileOrUpdate(context.Background(), f, "C123", "1722.0001", "inv-7", SourceAuto)
+	if err != nil {
+		t.Fatalf("FileOrUpdate() error = %v", err)
+	}
+	if !result.AlreadyExisted || result.Ref == nil || result.Ref.ID != "TOAD-3" {
+		t.Errorf("result = %+v, want AlreadyExisted on TOAD-3", result)
+	}
+	if len(tracker.createCalls) != 0 {
+		t.Errorf("CreateIssue calls = %d, want 0", len(tracker.createCalls))
+	}
+	if len(tracker.commentCalls) != 1 {
+		t.Errorf("PostComment calls = %d, want 1", len(tracker.commentCalls))
+	}
+	if tracker.statusCalls != 1 {
+		t.Errorf("GetIssueStatus calls = %d, want exactly 1 (status fetched once, reused for the delegate check)", tracker.statusCalls)
+	}
+}
+
+func TestLookupOpen(t *testing.T) {
+	tests := []struct {
+		name    string
+		seed    bool
+		status  *issuetracker.IssueStatus
+		wantHit bool
+	}{
+		{name: "missing", seed: false, wantHit: false},
+		{name: "open", seed: true, status: &issuetracker.IssueStatus{State: "Todo", StateType: "unstarted"}, wantHit: true},
+		{name: "completed", seed: true, status: &issuetracker.IssueStatus{State: "Done", StateType: "completed"}, wantHit: false},
+		// Canceled/duplicate tickets still count as tracked: no regression.
+		{name: "canceled", seed: true, status: &issuetracker.IssueStatus{State: "Canceled", StateType: "canceled"}, wantHit: true},
+		{name: "duplicate by name", seed: true, status: &issuetracker.IssueStatus{State: "Duplicate"}, wantHit: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tracker := &fakeTracker{status: tt.status}
+			store := newFakeStore()
+			e := New(tracker, store, config.TicketConfig{}, nil)
+			if tt.seed {
+				seedIndex(t, store, "TOAD-3")
+			}
+			got, err := e.LookupOpen(context.Background(), "sentry:42")
+			if err != nil {
+				t.Fatalf("LookupOpen() error = %v", err)
+			}
+			if tt.wantHit {
+				if got == nil || got.IssueID != "TOAD-3" {
+					t.Errorf("LookupOpen() = %+v, want TOAD-3 entry", got)
+				}
+			} else if got != nil {
+				t.Errorf("LookupOpen() = %+v, want nil", got)
+			}
+			if !tt.seed && tracker.statusCalls != 0 {
+				t.Errorf("GetIssueStatus calls = %d on a miss, want 0", tracker.statusCalls)
+			}
+		})
+	}
+}
+
+// TestLookupOpen_StatusErrorTreatsAsOpen: a status fetch failure must not
+// trigger a duplicate investigation — the entry is returned as open (the
+// caller will reobserve, the conservative choice), with no error.
+func TestLookupOpen_StatusErrorTreatsAsOpen(t *testing.T) {
+	tracker := &fakeTracker{statusErr: errors.New("linear down")}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seedIndex(t, store, "TOAD-3")
+
+	got, err := e.LookupOpen(context.Background(), "sentry:42")
+	if err != nil {
+		t.Fatalf("LookupOpen() error = %v", err)
+	}
+	if got == nil || got.IssueID != "TOAD-3" {
+		t.Errorf("LookupOpen() = %+v, want TOAD-3 entry on status error", got)
+	}
+}
+
+func TestReobserve_CommentsAndBumps(t *testing.T) {
+	tracker := &fakeTracker{status: &issuetracker.IssueStatus{State: "Todo"}}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, fixedPermalink("https://slack.example.com/p1"))
+	seeded := seedIndex(t, store, "TOAD-3")
+
+	f := investigation.Findings{SentryIssueIDs: []string{"42"}, Reasoning: "Fired again."}
+	result, err := e.Reobserve(context.Background(), seeded, f, "C1", "1.0", SourceAuto)
+	if err != nil {
+		t.Fatalf("Reobserve() error = %v", err)
+	}
+	if !result.AlreadyExisted || result.Ref.ID != "TOAD-3" {
+		t.Errorf("result = %+v, want AlreadyExisted TOAD-3", result)
+	}
+	if len(tracker.commentCalls) != 1 || !strings.Contains(tracker.commentCalls[0].body, "https://slack.example.com/p1") {
+		t.Errorf("comment calls = %+v, want one comment with permalink", tracker.commentCalls)
+	}
+	entry, _ := store.GetTicketIndex("sentry:42")
+	if !entry.LastSeenAt.After(seeded.LastSeenAt) {
+		t.Error("LastSeenAt not bumped")
+	}
+}
+
+func TestReobserve_DelegatedSkipsComment(t *testing.T) {
+	tracker := &fakeTracker{status: &issuetracker.IssueStatus{State: "Todo", DelegateName: "Biome"}}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seeded := seedIndex(t, store, "TOAD-3")
+
+	if _, err := e.Reobserve(context.Background(), seeded, investigation.Findings{}, "C1", "1.0", SourceAuto); err != nil {
+		t.Fatalf("Reobserve() error = %v", err)
+	}
+	if len(tracker.commentCalls) != 0 {
+		t.Errorf("PostComment calls = %d, want 0 on a delegated ticket", len(tracker.commentCalls))
+	}
+}
+
+// TestReobserve_HoldsKeyLock: Reobserve must serialize with FileOrUpdate on
+// the same key — while the key lock is held elsewhere, Reobserve blocks.
+func TestReobserve_HoldsKeyLock(t *testing.T) {
+	tracker := &fakeTracker{}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seeded := seedIndex(t, store, "TOAD-3")
+
+	unlock := e.lockKey("sentry:42")
+	done := make(chan struct{})
+	go func() {
+		_, _ = e.Reobserve(context.Background(), seeded, investigation.Findings{}, "C1", "1.0", SourceAuto)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("Reobserve completed while the key lock was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reobserve did not complete after the key lock was released")
+	}
+}
+
+// TestReobserve_StaleEntryUsesCurrentIndexRow: the caller's entry is stale
+// (the key was re-pointed to a regression ticket after LookupOpen). Reobserve
+// must act on the CURRENT index row, never re-point the key back.
+func TestReobserve_StaleEntryUsesCurrentIndexRow(t *testing.T) {
+	tracker := &fakeTracker{status: &issuetracker.IssueStatus{State: "Todo", StateType: "unstarted"}}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	stale := seedIndex(t, store, "TOAD-3")
+	seedIndex(t, store, "TOAD-50")
+
+	result, err := e.Reobserve(context.Background(), stale, investigation.Findings{Reasoning: "Again."}, "C1", "1.0", SourceAuto)
+	if err != nil {
+		t.Fatalf("Reobserve() error = %v", err)
+	}
+	if result.Ref == nil || result.Ref.ID != "TOAD-50" {
+		t.Errorf("Ref = %+v, want current ticket TOAD-50", result.Ref)
+	}
+	if len(tracker.commentCalls) != 1 || tracker.commentCalls[0].ref.ID != "TOAD-50" {
+		t.Errorf("comment calls = %+v, want exactly one on TOAD-50", tracker.commentCalls)
+	}
+	entry, _ := store.GetTicketIndex("sentry:42")
+	if entry.IssueID != "TOAD-50" {
+		t.Errorf("index IssueID = %q, want still TOAD-50", entry.IssueID)
+	}
+}
+
+func TestReobserve_DoneTicketReturnsErrNotOpen(t *testing.T) {
+	tracker := &fakeTracker{status: &issuetracker.IssueStatus{State: "Done", StateType: "completed"}}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seeded := seedIndex(t, store, "TOAD-3")
+
+	result, err := e.Reobserve(context.Background(), seeded, investigation.Findings{}, "C1", "1.0", SourceAuto)
+	if !errors.Is(err, ErrNotOpen) {
+		t.Fatalf("Reobserve() error = %v, want ErrNotOpen", err)
+	}
+	if result != nil {
+		t.Errorf("result = %+v, want nil", result)
+	}
+	if len(tracker.commentCalls) != 0 || len(tracker.createCalls) != 0 {
+		t.Errorf("comments = %d, creates = %d, want 0/0", len(tracker.commentCalls), len(tracker.createCalls))
+	}
+	entry, _ := store.GetTicketIndex("sentry:42")
+	if !entry.LastSeenAt.Equal(seeded.LastSeenAt) {
+		t.Error("index row was upserted; want untouched on a done ticket")
+	}
+}
+
+func TestReobserve_MissingRowReturnsErrNotOpen(t *testing.T) {
+	tracker := &fakeTracker{}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	entry := &state.TicketIndexEntry{ExternalKey: "sentry:42", IssueID: "TOAD-3"}
+
+	_, err := e.Reobserve(context.Background(), entry, investigation.Findings{}, "C1", "1.0", SourceAuto)
+	if !errors.Is(err, ErrNotOpen) {
+		t.Fatalf("Reobserve() error = %v, want ErrNotOpen", err)
+	}
+	if len(tracker.commentCalls) != 0 || tracker.statusCalls != 0 {
+		t.Errorf("comments = %d, status calls = %d, want 0/0", len(tracker.commentCalls), tracker.statusCalls)
+	}
+	if got, _ := store.GetTicketIndex("sentry:42"); got != nil {
+		t.Errorf("index row created: %+v", got)
+	}
+}
+
+// TestFileOrUpdate_CanceledTicketTrackedWithoutComment: a canceled ticket is
+// not a regression trigger — the recurrence counts as tracked (no new issue),
+// toad posts no comment on it, and last_seen is still bumped.
+func TestFileOrUpdate_CanceledTicketTrackedWithoutComment(t *testing.T) {
+	for _, st := range []*issuetracker.IssueStatus{
+		{State: "Won't fix", StateType: "canceled"},
+		{State: "Duplicate"},
+	} {
+		t.Run(st.State, func(t *testing.T) {
+			tracker := &fakeTracker{nextID: "TOAD-50", status: st}
+			store := newFakeStore()
+			e := New(tracker, store, config.TicketConfig{}, nil)
+			seeded := seedIndex(t, store, "TOAD-3")
+
+			f := investigation.Findings{Problem: "Again.", SentryIssueIDs: []string{"42"}, Reasoning: "Seen again."}
+			result, err := e.FileOrUpdate(context.Background(), f, "C123", "1722.0001", "inv-7", SourceAuto)
+			if err != nil {
+				t.Fatalf("FileOrUpdate() error = %v", err)
+			}
+			if !result.AlreadyExisted || result.Ref == nil || result.Ref.ID != "TOAD-3" {
+				t.Errorf("result = %+v, want AlreadyExisted on TOAD-3", result)
+			}
+			if len(tracker.createCalls) != 0 {
+				t.Errorf("CreateIssue calls = %d, want 0 (canceled is not a regression)", len(tracker.createCalls))
+			}
+			if len(tracker.commentCalls) != 0 {
+				t.Errorf("PostComment calls = %d, want 0 on a canceled ticket", len(tracker.commentCalls))
+			}
+			entry, _ := store.GetTicketIndex("sentry:42")
+			if entry.IssueID != "TOAD-3" || !entry.LastSeenAt.After(seeded.LastSeenAt) {
+				t.Errorf("index entry = %+v, want TOAD-3 with bumped LastSeenAt", entry)
+			}
+		})
+	}
+}
+
+func TestReobserve_CanceledTicketBumpsWithoutComment(t *testing.T) {
+	tracker := &fakeTracker{status: &issuetracker.IssueStatus{State: "Canceled", StateType: "canceled"}}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, nil)
+	seeded := seedIndex(t, store, "TOAD-3")
+
+	result, err := e.Reobserve(context.Background(), seeded, investigation.Findings{Reasoning: "Again."}, "C1", "1.0", SourceIncident)
+	if err != nil {
+		t.Fatalf("Reobserve() error = %v, want nil (canceled counts as tracked)", err)
+	}
+	if result == nil || !result.AlreadyExisted || result.Ref.ID != "TOAD-3" {
+		t.Errorf("result = %+v, want AlreadyExisted TOAD-3", result)
+	}
+	if len(tracker.commentCalls) != 0 {
+		t.Errorf("PostComment calls = %d, want 0 on a canceled ticket", len(tracker.commentCalls))
+	}
+	entry, _ := store.GetTicketIndex("sentry:42")
+	if !entry.LastSeenAt.After(seeded.LastSeenAt) {
+		t.Error("LastSeenAt not bumped")
+	}
+}
+
+// TestReobserve_CommentThrottledWithinHour: a re-observation less than 1h
+// after the last one bumps last_seen but posts no comment; at/after 1h it
+// comments again.
+func TestReobserve_CommentThrottledWithinHour(t *testing.T) {
+	base := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name        string
+		lastSeenAgo time.Duration
+		wantComment bool
+	}{
+		{"59m ago throttled", 59 * time.Minute, false},
+		{"just under 1h throttled", time.Hour - time.Second, false},
+		{"exactly 1h comments", time.Hour, true},
+		{"61m ago comments", 61 * time.Minute, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tracker := &fakeTracker{status: &issuetracker.IssueStatus{State: "Todo", StateType: "unstarted"}}
+			store := newFakeStore()
+			e := New(tracker, store, config.TicketConfig{}, nil)
+			e.now = func() time.Time { return base }
+			seeded := &state.TicketIndexEntry{
+				ExternalKey: "sentry:42", IssueID: "TOAD-3", IssueURL: "https://linear.app/toad/issue/TOAD-3",
+				CreatedAt: base.Add(-24 * time.Hour), LastSeenAt: base.Add(-tt.lastSeenAgo),
+			}
+			_ = store.UpsertTicketIndex(seeded)
+
+			result, err := e.Reobserve(context.Background(), seeded, investigation.Findings{Reasoning: "Again."}, "C1", "1.0", SourceAuto)
+			if err != nil {
+				t.Fatalf("Reobserve() error = %v", err)
+			}
+			if !result.AlreadyExisted {
+				t.Errorf("AlreadyExisted = false, want true")
+			}
+			if got := len(tracker.commentCalls) == 1; got != tt.wantComment {
+				t.Errorf("commented = %v (calls %d), want %v", got, len(tracker.commentCalls), tt.wantComment)
+			}
+			entry, _ := store.GetTicketIndex("sentry:42")
+			if !entry.LastSeenAt.Equal(base) {
+				t.Errorf("LastSeenAt = %v, want bumped to %v", entry.LastSeenAt, base)
+			}
+		})
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // validTestCfg returns a defaults config with a valid repo for validation tests.
@@ -804,5 +806,273 @@ func TestDefaults_LinearAgent(t *testing.T) {
 	}
 	if cfg.LinearAgent.PollSeconds != 15 {
 		t.Errorf("poll_seconds default = %d, want 15", cfg.LinearAgent.PollSeconds)
+	}
+}
+
+func TestMCPServerConfig_ParsesNewFields(t *testing.T) {
+	yamlContent := `
+agent:
+  mcp_alert_channel: toad-alerts
+  mcp_servers:
+    sentry:
+      command: npx
+      args: ["a"]
+      env:
+        K: "${X}"
+      allowed_tools: [find_issues]
+      hint: "h"
+    remote:
+      url: https://example.com/mcp
+      headers:
+        Authorization: "Sentry-Bearer ${T}"
+`
+	yamlPath := t.TempDir() + "/c.yaml"
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaults()
+	if err := loadFile(cfg, yamlPath); err != nil {
+		t.Fatalf("loadFile: %v", err)
+	}
+	if cfg.Agent.MCPAlertChannel != "toad-alerts" {
+		t.Errorf("MCPAlertChannel = %q", cfg.Agent.MCPAlertChannel)
+	}
+	s := cfg.Agent.MCPServers["sentry"]
+	if len(s.Args) != 1 || s.Args[0] != "a" {
+		t.Errorf("Args = %v", s.Args)
+	}
+	if s.Env["K"] != "${X}" {
+		t.Errorf("Env = %v", s.Env)
+	}
+	if len(s.AllowedTools) != 1 || s.AllowedTools[0] != "find_issues" {
+		t.Errorf("AllowedTools = %v", s.AllowedTools)
+	}
+	if s.Hint != "h" {
+		t.Errorf("Hint = %q", s.Hint)
+	}
+	r := cfg.Agent.MCPServers["remote"]
+	if r.Headers["Authorization"] != "Sentry-Bearer ${T}" {
+		t.Errorf("Headers = %v", r.Headers)
+	}
+}
+
+func validateMCP(t *testing.T, s MCPServerConfig) error {
+	t.Helper()
+	cfg := validTestCfg()
+	cfg.Slack.AppToken = "xapp-test"
+	cfg.Slack.BotToken = "xoxb-test"
+	cfg.Agent.MCPServers = map[string]MCPServerConfig{"srv": s}
+	return Validate(cfg)
+}
+
+func TestValidate_ArgsEnvRequireCommand(t *testing.T) {
+	for _, s := range []MCPServerConfig{
+		{URL: "https://example.com", Args: []string{"a"}},
+		{URL: "https://example.com", Env: map[string]string{"K": "v"}},
+	} {
+		err := validateMCP(t, s)
+		if err == nil || !strings.Contains(err.Error(), "args/env require command") {
+			t.Errorf("expected args/env require command error, got %v", err)
+		}
+	}
+}
+
+func TestValidate_HeadersRequireURL(t *testing.T) {
+	err := validateMCP(t, MCPServerConfig{Command: "cmd", Headers: map[string]string{"X": "y"}})
+	if err == nil || !strings.Contains(err.Error(), "headers require url") {
+		t.Errorf("expected headers require url error, got %v", err)
+	}
+}
+
+func TestValidate_AuthTokenEnvAndAuthorizationHeaderConflict(t *testing.T) {
+	err := validateMCP(t, MCPServerConfig{
+		URL:          "https://example.com",
+		AuthTokenEnv: "TOK",
+		Headers:      map[string]string{"authorization": "Bearer ${T}"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "auth_token_env") {
+		t.Errorf("expected auth_token_env conflict error, got %v", err)
+	}
+}
+
+func TestIncidentDefaults(t *testing.T) {
+	cfg := defaults()
+	if err := yaml.Unmarshal([]byte(""), cfg); err != nil {
+		t.Fatal(err)
+	}
+	i := cfg.Incident
+	if i.Mode != "off" || i.Model != "claude-fable-5-2" || i.TimeoutMin != 15 || i.MaxPerHour != 12 {
+		t.Errorf("bad incident defaults: %+v", i)
+	}
+	o := i.Owners
+	if o.HistoryDays != 365 || o.HalfLifeDays != 90 || o.ClearShare != 0.5 || o.MinWeight != 1.0 || o.RelatedDays != 180 {
+		t.Errorf("bad owner defaults: %+v", o)
+	}
+	if i.Delegate.Enabled || i.Delegate.Agent != "Biome" || i.Delegate.MinConfidence != 0.8 {
+		t.Errorf("bad delegate defaults: %+v", i.Delegate)
+	}
+}
+
+func TestIncidentPartialYAMLKeepsDefaults(t *testing.T) {
+	cfg := defaults()
+	src := "incident:\n  mode: shadow\n  owners:\n    history_days: 30\n  delegate:\n    enabled: true\n"
+	if err := yaml.Unmarshal([]byte(src), cfg); err != nil {
+		t.Fatal(err)
+	}
+	i := cfg.Incident
+	if i.Mode != "shadow" || i.Owners.HistoryDays != 30 {
+		t.Errorf("overrides lost: %+v", i)
+	}
+	if i.Model != "claude-fable-5-2" || i.TimeoutMin != 15 || i.MaxPerHour != 12 ||
+		i.Owners.HalfLifeDays != 90 || i.Owners.ClearShare != 0.5 || i.Delegate.Agent != "Biome" || i.Delegate.MinConfidence != 0.8 {
+		t.Errorf("defaults lost on partial YAML: %+v", i)
+	}
+}
+
+func TestIncidentValidate(t *testing.T) {
+	base := func() *Config {
+		cfg := validTestCfg()
+		cfg.Slack.AppToken = "xapp-test"
+		cfg.Slack.BotToken = "xoxb-test"
+		return cfg
+	}
+	cfg := base()
+	cfg.Incident.Mode = "bogus"
+	if err := Validate(cfg); err == nil {
+		t.Error("bad mode should fail")
+	}
+
+	cfg = base()
+	cfg.Incident.Mode = "live"
+	cfg.Incident.Channels = map[string]IncidentChannel{"alerts": {Team: "ENG"}}
+	err := Validate(cfg)
+	if err == nil || !strings.Contains(err.Error(), "incident.owners.roster required in live mode") {
+		t.Errorf("live without roster: %v", err)
+	}
+
+	cfg = base()
+	cfg.Incident.Mode = "shadow"
+	cfg.Incident.Channels = map[string]IncidentChannel{"alerts": {}}
+	if err := Validate(cfg); err == nil {
+		t.Error("channel with empty team should fail")
+	}
+
+	cfg = base()
+	cfg.Incident.Mode = "off"
+	cfg.Incident.Channels = map[string]IncidentChannel{"alerts": {}}
+	if err := Validate(cfg); err != nil {
+		t.Errorf("off mode skips incident checks: %v", err)
+	}
+
+	cfg = base()
+	cfg.Incident.Mode = "live"
+	cfg.Incident.Channels = map[string]IncidentChannel{"alerts": {Team: "ENG"}}
+	cfg.Incident.Owners.Roster = []RosterMember{{Email: "a@b.c"}}
+	if err := Validate(cfg); err != nil {
+		t.Errorf("valid live config: %v", err)
+	}
+}
+
+func TestIsIncidentChannel(t *testing.T) {
+	i := IncidentConfig{Mode: "off", Channels: map[string]IncidentChannel{"alerts": {Team: "ENG"}}}
+	if _, ok := i.IsIncidentChannel("alerts"); ok {
+		t.Error("off must be false")
+	}
+	i.Mode = "shadow"
+	ch, ok := i.IsIncidentChannel("alerts")
+	if !ok || ch.Team != "ENG" {
+		t.Errorf("got %+v %v", ch, ok)
+	}
+	if _, ok := i.IsIncidentChannel("random"); ok {
+		t.Error("unlisted must be false")
+	}
+}
+
+func TestRosterMemberIsActive(t *testing.T) {
+	f := false
+	if !(RosterMember{}).IsActive() || (RosterMember{Active: &f}).IsActive() {
+		t.Error("IsActive wrong")
+	}
+}
+
+func TestIncidentValidate_LimitsAndRoster(t *testing.T) {
+	base := func() *Config {
+		cfg := validTestCfg()
+		cfg.Slack.AppToken = "xapp-test"
+		cfg.Slack.BotToken = "xoxb-test"
+		cfg.Incident.Mode = "shadow"
+		cfg.Incident.Channels = map[string]IncidentChannel{"alerts": {Team: "ENG"}}
+		cfg.Incident.Owners.Roster = []RosterMember{{Email: "a@b.c"}}
+		return cfg
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"zero timeout", func(c *Config) { c.Incident.TimeoutMin = 0 }, "incident.timeout_minutes"},
+		{"negative timeout", func(c *Config) { c.Incident.TimeoutMin = -1 }, "incident.timeout_minutes"},
+		{"zero max_per_hour", func(c *Config) { c.Incident.MaxPerHour = 0 }, "incident.max_per_hour"},
+		{"negative max_per_hour", func(c *Config) { c.Incident.MaxPerHour = -3 }, "incident.max_per_hour"},
+		{"roster empty email", func(c *Config) {
+			c.Incident.Owners.Roster = []RosterMember{{Email: "a@b.c"}, {Email: "  ", Git: []string{"bob"}}}
+		}, "incident.owners.roster[1]: email is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			tt.mutate(cfg)
+			err := Validate(cfg)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Validate() = %v, want error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+	if err := Validate(base()); err != nil {
+		t.Errorf("valid shadow config: %v", err)
+	}
+	off := base()
+	off.Incident.Mode = "off"
+	off.Incident.TimeoutMin = 0
+	off.Incident.MaxPerHour = 0
+	if err := Validate(off); err != nil {
+		t.Errorf("off mode skips incident checks: %v", err)
+	}
+}
+
+// TestValidate_MCPServerNamesAndToolsSafe: server names and allowed_tools
+// become --allowedTools entries (mcp__<server>__<tool>), so anything beyond
+// [A-Za-z0-9_.-] (e.g. "a,Bash") could inject extra tool grants.
+func TestValidate_MCPServerNamesAndToolsSafe(t *testing.T) {
+	base := func(name string, tools ...string) *Config {
+		cfg := validTestCfg()
+		cfg.Slack.AppToken = "xapp-test"
+		cfg.Slack.BotToken = "xoxb-test"
+		cfg.Agent.MCPServers = map[string]MCPServerConfig{
+			name: {URL: "https://example.com", AllowedTools: tools},
+		}
+		return cfg
+	}
+	if err := Validate(base("sentry-prod.v2_x", "search_issues", "get.event-1")); err != nil {
+		t.Errorf("valid names rejected: %v", err)
+	}
+	bad := []struct {
+		name  string
+		tools []string
+	}{
+		{"a,Bash", nil},
+		{"sentry prod", nil},
+		{"", nil},
+		{"sentry", []string{"a,Bash"}},
+		{"sentry", []string{"search issues"}},
+		{"sentry", []string{"*"}},
+		{"sentry", []string{""}},
+		{"sentry", []string{"Bash(rm:*)"}},
+	}
+	for _, b := range bad {
+		err := Validate(base(b.name, b.tools...))
+		if err == nil || !strings.Contains(err.Error(), "agent.mcp_servers") {
+			t.Errorf("Validate(name=%q tools=%q) = %v, want agent.mcp_servers error", b.name, b.tools, err)
+		}
 	}
 }

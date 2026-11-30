@@ -20,6 +20,7 @@ import (
 	"github.com/scaler-tech/toad/internal/config"
 	"github.com/scaler-tech/toad/internal/investigation"
 	"github.com/scaler-tech/toad/internal/linearauth"
+	"github.com/scaler-tech/toad/internal/mcphealth"
 	"github.com/scaler-tech/toad/internal/state"
 	"github.com/scaler-tech/toad/internal/toadpath"
 	"github.com/scaler-tech/toad/internal/update"
@@ -126,6 +127,7 @@ type apiResponse struct {
 	Aggregates         *apiAggregates      `json:"aggregates,omitempty"`
 	Series             *apiSeries          `json:"series,omitempty"`
 	Channels           []apiChannel        `json:"channels,omitempty"`
+	MCPHealth          []apiMCPHealth      `json:"mcp_health,omitempty"`
 	LinearAppConnected bool                `json:"linear_app_connected"`
 	AutoUpdate         bool                `json:"auto_update"`
 	AutoRestarting     bool                `json:"auto_restarting,omitempty"`
@@ -317,6 +319,18 @@ type apiSeries struct {
 	IntakeDaily  []int `json:"intake_daily"`
 	QAHourly     []int `json:"qa_hourly"`
 	QADaily      []int `json:"qa_daily"`
+}
+
+// apiMCPHealth is one MCP server's last health probe, as published by the
+// daemon's mcphealth.Monitor under the mcp_health setting.
+type apiMCPHealth struct {
+	Name         string   `json:"name"`
+	OK           bool     `json:"ok"`
+	Detail       string   `json:"detail,omitempty"`
+	MissingTools []string `json:"missing_tools,omitempty"`
+	Tools        []string `json:"tools"`
+	ToolCount    int      `json:"tool_count"`
+	CheckedAt    int64    `json:"checked_at,omitempty"`
 }
 
 // apiChannel is a row in the dashboard's System-tab channel list — the merge
@@ -725,6 +739,29 @@ func apiDataHandler(db *state.DB, cfg *config.Config) http.HandlerFunc {
 						Name:          ch.Name,
 						DigestEnabled: !disabled[ch.ID],
 					})
+				}
+			}
+		}
+
+		// --- MCP health (System tab) --- omitted until the daemon's health
+		// monitor has completed a probe round.
+		if raw, _ := db.GetSetting(mcphealth.SettingKey); raw != "" {
+			var results []mcphealth.Result
+			if err := json.Unmarshal([]byte(raw), &results); err == nil {
+				resp.MCPHealth = make([]apiMCPHealth, 0, len(results))
+				for _, r := range results {
+					row := apiMCPHealth{
+						Name:         r.Name,
+						OK:           r.OK,
+						Detail:       r.Detail,
+						MissingTools: r.MissingTools,
+						Tools:        r.Tools,
+						ToolCount:    len(r.Tools),
+					}
+					if !r.CheckedAt.IsZero() {
+						row.CheckedAt = r.CheckedAt.Unix()
+					}
+					resp.MCPHealth = append(resp.MCPHealth, row)
 				}
 			}
 		}

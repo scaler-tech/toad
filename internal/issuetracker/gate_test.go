@@ -289,6 +289,28 @@ func TestIsDone(t *testing.T) {
 	}
 }
 
+// TestIsDone_StateType covers custom-named terminal states: Linear's
+// workflow state TYPE (completed/canceled) is authoritative even when the
+// team renamed the state (e.g. "Shipped").
+func TestIsDone_StateType(t *testing.T) {
+	tests := []struct {
+		state, stateType string
+		want             bool
+	}{
+		{"Shipped", "completed", true},
+		{"Won't fix", "canceled", true},
+		{"In Review", "started", false},
+		{"Triage", "triage", false},
+		{"", "", false},
+	}
+	for _, tt := range tests {
+		s := &IssueStatus{State: tt.state, StateType: tt.stateType}
+		if got := s.IsDone(); got != tt.want {
+			t.Errorf("IsDone() for %q/%q = %v, want %v", tt.state, tt.stateType, got, tt.want)
+		}
+	}
+}
+
 func TestIsActivelyAssigned(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -335,5 +357,36 @@ func TestIsActivelyAssigned(t *testing.T) {
 				t.Errorf("IsActivelyAssigned(%d) = %v, want %v", tt.staleDays, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestIsCompleted: only genuinely completed work counts (the regression
+// trigger). Canceled/duplicate/won't-fix tickets are terminal (IsDone) but
+// not completed, by state type or — when the type is unknown — by name.
+func TestIsCompleted(t *testing.T) {
+	tests := []struct {
+		state, stateType string
+		want             bool
+	}{
+		{"Done", "completed", true},
+		{"Shipped", "completed", true},
+		{"Done", "", true},
+		{"done", "", true},
+		{"Canceled", "canceled", false},
+		{"Won't fix", "canceled", false},
+		{"Duplicate", "canceled", false},
+		{"Canceled", "", false},
+		{"Cancelled", "", false}, //nolint:misspell // Linear uses British spelling
+		{"Duplicate", "", false},
+		{"Won't fix", "", false},
+		{"Done", "started", false},
+		{"In Progress", "started", false},
+		{"", "", false},
+	}
+	for _, tt := range tests {
+		s := &IssueStatus{State: tt.state, StateType: tt.stateType}
+		if got := s.IsCompleted(); got != tt.want {
+			t.Errorf("IsCompleted() for %q/%q = %v, want %v", tt.state, tt.stateType, got, tt.want)
+		}
 	}
 }

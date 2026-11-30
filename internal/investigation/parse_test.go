@@ -352,3 +352,54 @@ func TestPrompt_ReasoningInstruction(t *testing.T) {
 		}
 	}
 }
+
+func TestParse_ProposedSolutionAndImpact(t *testing.T) {
+	raw := `{"feasible": true, "title": "t", "problem": "p", "root_cause": "r", "proposed_solution": "Add a zero guard in billing/export/aggregate.py before the division.", "impact": "About 40 users and 120 events in the last hour.", "evidence": [], "confidence": 0.7, "reasoning": "x"}`
+	f, err := ParseFindings(raw)
+	if err != nil {
+		t.Fatalf("ParseFindings() error = %v", err)
+	}
+	if f.ProposedSolution != "Add a zero guard in billing/export/aggregate.py before the division." {
+		t.Errorf("ProposedSolution = %q", f.ProposedSolution)
+	}
+	if f.Impact != "About 40 users and 120 events in the last hour." {
+		t.Errorf("Impact = %q", f.Impact)
+	}
+}
+
+func TestParse_IgnoresAgentSuppliedOwnerAndPreviousIssue(t *testing.T) {
+	raw := `{"feasible": true, "title": "t", "problem": "p", "OwnerNote": "evil", "PreviousIssueURL": "https://evil.example", "owner_note": "evil", "previous_issue_url": "https://evil.example", "confidence": 0.7, "reasoning": "x"}`
+	f, err := ParseFindings(raw)
+	if err != nil {
+		t.Fatalf("ParseFindings() error = %v", err)
+	}
+	if f.OwnerNote != "" || f.PreviousIssueURL != "" {
+		t.Errorf("OwnerNote/PreviousIssueURL must never come from model output, got %q / %q", f.OwnerNote, f.PreviousIssueURL)
+	}
+}
+
+func TestPrompt_IncidentRules(t *testing.T) {
+	p := buildPrompt(Request{Text: "alert: TypeError in checkout", Incident: true})
+	for _, want := range []string{
+		`"proposed_solution"`,
+		`"impact"`,
+		"alert time ±2h",
+		"Sentry event detail first",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("incident prompt missing %q", want)
+		}
+	}
+}
+
+func TestPrompt_NonIncidentHasProposedSolutionButNoImpact(t *testing.T) {
+	p := buildPrompt(Request{Text: "the export job double-counts refunds"})
+	if !strings.Contains(p, `"proposed_solution"`) {
+		t.Error("prompt must request proposed_solution in every investigation")
+	}
+	for _, unwanted := range []string{`"impact"`, "alert time ±2h", "Sentry event detail first"} {
+		if strings.Contains(p, unwanted) {
+			t.Errorf("non-incident prompt must not contain %q", unwanted)
+		}
+	}
+}

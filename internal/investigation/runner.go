@@ -58,7 +58,16 @@ type Request struct {
 	TicketContext string             // pre-formatted <linked_tickets> block or ""
 	Repo          *config.RepoConfig // resolved; required
 	Timeout       time.Duration      // FromMessage: 4m; FromOpportunity: 10m
+
+	DataSources []DataSource // healthy (or not yet probed) MCP servers
+	Unavailable []string     // configured but unhealthy server names
+
+	Model    string // per-run model override; "" = runner default
+	Incident bool   // incident investigation (prompt rules arrive separately)
 }
+
+// DataSource is a usable MCP data source and its usage guidance.
+type DataSource struct{ Name, Hint string }
 
 // Run syncs the target repo (if a syncer is configured), runs the
 // investigation agent read-only against it, and parses the result into a
@@ -84,9 +93,13 @@ func (r *Runner) Run(ctx context.Context, req Request) (*Findings, error) {
 		additionalDirs = append(additionalDirs, path)
 	}
 
+	model := r.model
+	if req.Model != "" {
+		model = req.Model
+	}
 	opts := agent.RunOpts{
 		Prompt:          buildPrompt(req),
-		Model:           r.model,
+		Model:           model,
 		WorkDir:         req.Repo.Path,
 		Timeout:         req.Timeout,
 		Permissions:     agent.PermissionReadOnly,
@@ -95,7 +108,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (*Findings, error) {
 		AllowedMCPTools: r.allowedMCPTools,
 	}
 
-	slog.Debug("running investigation", "model", r.model, "repo", req.Repo.Name)
+	slog.Debug("running investigation", "model", model, "repo", req.Repo.Name)
 
 	result, err := r.agent.Run(ctx, opts)
 	if err != nil {

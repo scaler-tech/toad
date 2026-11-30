@@ -309,3 +309,10 @@ func resolveRequesterIdentity(client *islack.Client) func(userID string) string 
 		return ""
 	}
 }
+
+// deniedReadPaths is the read-deny list handed to every read-only agent run:
+// the toad home (state DB, tokens, rendered MCP config) and /proc (another
+// process's environ/cmdline would leak secrets passed via env).
+func deniedReadPaths(toadHome string) []string {
+	return []string{toadHome, "/proc"}
+}

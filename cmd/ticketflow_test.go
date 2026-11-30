@@ -961,7 +961,7 @@ func TestInvestigateFromDigest_UnresolvableRepoReturnsError(t *testing.T) {
 	opp := digest.Opportunity{Summary: "fix it", Category: "bug", Confidence: 0.9}
 	msg := digest.Message{Channel: "C3", ThreadTS: "300.1", Text: "something broke"}
 
-	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, nil, 600, opp, msg, nil, nil)
+	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, nil, 600, opp, msg, nil, nil, nil)
 	if err == nil {
 		t.Fatal("expected an error for an unresolvable repo")
 	}
@@ -997,7 +997,7 @@ func TestDigestFlow_AutoFiledTicketBacklinksInvestigation(t *testing.T) {
 
 	// B_SENTRY is allowlisted, so investigateFromDigest must NOT clear
 	// findings.SentryIssueIDs before saving the InvestigationRecord.
-	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, db, 600, opp, msg, nil, []string{"B_SENTRY"})
+	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, db, 600, opp, msg, nil, []string{"B_SENTRY"}, nil)
 	if err != nil {
 		t.Fatalf("investigateFromDigest: %v", err)
 	}
@@ -1075,7 +1075,7 @@ func TestDigestSaveThenCTAReuse_NonCorroboratedClearsSentryID(t *testing.T) {
 
 	// B_SENTRY is allowlisted, but digestMsg.BotID is empty, so this report
 	// stays non-corroborated regardless.
-	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, db, 600, opp, digestMsg, nil, []string{"B_SENTRY"})
+	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, db, 600, opp, digestMsg, nil, []string{"B_SENTRY"}, nil)
 	if err != nil {
 		t.Fatalf("investigateFromDigest: %v", err)
 	}
@@ -1139,7 +1139,7 @@ func TestDigestSaveThenCTAReuse_CorroboratedKeepsSentryID(t *testing.T) {
 	opp := digest.Opportunity{Summary: "double refunds", Category: "bug", Confidence: 0.99, Repo: "svc"}
 	digestMsg := digest.Message{Channel: "C21", ThreadTS: "2100.1", ChannelName: "eng-alerts", Text: "double refunds " + billing42SentryLink, BotID: "B_SENTRY"}
 
-	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, db, 600, opp, digestMsg, nil, []string{"B_SENTRY"})
+	findings, err := investigateFromDigest(context.Background(), resolver, investRunner, investigateSem, db, 600, opp, digestMsg, nil, []string{"B_SENTRY"}, nil)
 	if err != nil {
 		t.Fatalf("investigateFromDigest: %v", err)
 	}
@@ -1894,5 +1894,23 @@ func TestIssueReferencedByHumans(t *testing.T) {
 				t.Errorf("got %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestSplitDataSources(t *testing.T) {
+	servers := map[string]config.MCPServerConfig{
+		"sentry":   {Hint: "errors"},
+		"metabase": {Hint: "sql"},
+		"posthog":  {Hint: "analytics"},
+	}
+	ds, un := splitDataSources(servers, map[string]bool{"metabase": false, "sentry": true})
+	if len(un) != 1 || un[0] != "metabase" {
+		t.Fatalf("unavailable = %v", un)
+	}
+	if len(ds) != 2 || ds[0].Name != "posthog" || ds[1].Name != "sentry" || ds[1].Hint != "errors" {
+		t.Fatalf("data sources = %+v", ds)
+	}
+	if d, u := (flowDeps{}).sources(); d != nil || u != nil {
+		t.Fatal("nil dataSources must yield nil, nil")
 	}
 }
