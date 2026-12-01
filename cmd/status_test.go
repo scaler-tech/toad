@@ -616,3 +616,53 @@ func TestStatus_RendersMCPHealth(t *testing.T) {
 		t.Errorf("sentry row should be ok: %+v", resp.MCPHealth[1])
 	}
 }
+
+func TestAPIData_IncidentStats(t *testing.T) {
+	db := newTestDB(t)
+	now := time.Now()
+	inc := func(name string, n int, ago time.Duration) {
+		for i := 0; i < n; i++ {
+			if err := db.IncrementMetric(name, now.Add(-ago)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	inc("incident_filed", 2, 0)
+	inc("incident_filed", 3, 48*time.Hour)
+	inc("incident_filed", 9, 10*24*time.Hour) // outside the window
+	inc("incident_delegated", 2, 0)
+	inc("incident_not_delegated", 3, 24*time.Hour)
+	inc("incident_fallback", 1, 0)
+	inc("incident_no_tools", 1, 0)
+	inc("incident_source:sentry", 4, 0)
+
+	cfg := &config.Config{}
+	cfg.Incident.Mode = config.IncidentModeShadow
+	cfg.Agent.MCPServers = map[string]config.MCPServerConfig{"sentry": {}, "metabase": {}}
+
+	rec := httptest.NewRecorder()
+	apiDataHandler(db, cfg)(rec, httptest.NewRequest("GET", "/api/data", nil))
+	var resp apiResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := resp.Incident
+	if got == nil {
+		t.Fatalf("incident block missing: %s", rec.Body.String())
+	}
+	if got.Days != 7 || got.Filed != 5 || got.Delegated != 2 || got.NotDelegated != 3 || got.Fallback != 1 || got.NoTools != 1 {
+		t.Errorf("stats = %+v", got)
+	}
+	if got.Sources["sentry"] != 4 {
+		t.Errorf("sources = %v, want sentry=4", got.Sources)
+	}
+
+	cfg.Incident.Mode = config.IncidentModeOff
+	rec = httptest.NewRecorder()
+	apiDataHandler(db, cfg)(rec, httptest.NewRequest("GET", "/api/data", nil))
+	resp = apiResponse{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Incident != nil {
+		t.Errorf("incident block present with mode off: %+v", resp.Incident)
+	}
+}

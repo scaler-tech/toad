@@ -128,12 +128,15 @@ func buildRulesBlock(req Request) string {
 			`this is an INCIDENT investigation of a production alert: "proposed_solution" and "impact" are both REQUIRED — never leave them empty unless the verdict is infeasible`,
 			`impact states who and how much is affected (users, events, frequency, first/last seen) using counts from Sentry, PostHog or other data sources — never guess numbers you did not read`,
 			`read the Sentry event detail first (stack trace, tags, breadcrumbs, release) before you search the code or query logs`,
+			`always fill proposed_solution with a concrete, buildable fix: the files, the change, and the test that proves it — even at low confidence`,
+			`fill blockers with what you could not confirm and what the owner must check or decide; leave it empty only when the fix is ready to build`,
+			`cite data-source evidence with kind log (log group + query), metric (namespace/metric), query (Metabase database + query shape) or analytics (PostHog insight/query)`,
 			`bound every log or data query to the alert time ±2h — never run unbounded or open-ended time-range queries`,
 		)
 	}
 	// Never order the model to use a sentry server that is down.
 	if len(req.SentryRefs) > 0 && !slices.Contains(req.Unavailable, "sentry") {
-		rules = append(rules, `a Sentry issue reference is present above — use the sentry MCP tools to pull the full issue and its Seer root-cause analysis BEFORE concluding; do not guess at a stack trace you haven't actually read`)
+		rules = append(rules, `a Sentry issue reference is present above — use the sentry MCP tools to read the full issue, stack trace and breadcrumbs BEFORE concluding; do not guess at a stack trace you haven't actually read`)
 	}
 
 	var b strings.Builder
@@ -181,11 +184,13 @@ Your final message MUST be exactly one JSON object matching this schema (all fie
   "proposed_solution": "1. In billing/export/aggregate.py, skip refund rows whose superseded_by is set before summing. 2. Add a test for an order with one superseded partial refund. Risk: other callers of aggregate() may rely on raw totals — check them.",%[5]s
   "evidence": [
     {"kind": "file", "ref": "billing/export/aggregate.py:118", "note": "sums all refund rows with no supersede/dedup filter"},
+    {"kind": "log", "ref": "/aws/lambda/billing-export: filter @message like /refund/", "note": "47 matches in the last hour, all for orders with partial refunds"},
     {"kind": "thread", "ref": "slack-thread", "note": "@alice reports totals are ~2x expected for partially refunded orders"}
   ],
   "scope": ["Filter superseded partial-refund rows before summing in aggregate()"],
   "non_goals": ["Do not change the refund creation flow or database schema"],
   "acceptance_criteria": ["Export totals for an order with a superseded partial refund match the sum of only its active refund rows", "Existing full-refund and no-refund export totals are unchanged"],
+  "blockers": [],
   "confidence": 0.8,
   "repo": "billing-service",
   "sentry_issue_ids": ["BILL-4521"],

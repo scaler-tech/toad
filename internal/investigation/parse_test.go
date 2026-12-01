@@ -403,3 +403,13 @@ func TestPrompt_NonIncidentHasProposedSolutionButNoImpact(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFindings_IgnoresModelTrace(t *testing.T) {
+	f, err := ParseFindings(`{"feasible": true, "trace": {"tool_calls": 99}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Trace != nil {
+		t.Errorf("model-supplied trace must be cleared, got %+v", f.Trace)
+	}
+}

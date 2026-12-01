@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -157,7 +158,11 @@ func (c *ClaudeProvider) runOnce(ctx context.Context, opts RunOpts, extraEnv []s
 		slog.Debug("claude stderr", "stderr", stderrStr)
 	}
 
-	result, err := parseEnvelope(output)
+	parse := parseEnvelope
+	if opts.TraceTools {
+		parse = parseStream
+	}
+	result, err := parse(output)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +183,9 @@ func buildArgs(opts RunOpts) []string {
 	args := []string{
 		"--print",
 		"--output-format", "json",
+	}
+	if opts.TraceTools {
+		args = []string{"--print", "--output-format", "stream-json", "--verbose"}
 	}
 
 	if opts.Model != "" {
@@ -254,5 +262,80 @@ func parseEnvelope(output []byte) (*RunResult, error) {
 		Result:    env.Result,
 		SessionID: env.SessionID,
 		CostUSD:   env.CostUSD,
+	}, nil
+}
+
+// streamEvent is one line of `claude --output-format stream-json --verbose`.
+type streamEvent struct {
+	Type    string `json:"type"`
+	Message struct {
+		Content []struct {
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
+			ToolUseID string          `json:"tool_use_id"`
+			IsError   bool            `json:"is_error"`
+		} `json:"content"`
+	} `json:"message"`
+	claudeEnvelope
+}
+
+// parseStream parses stream-json output: it collects every tool call and
+// builds the result from the final "result" event exactly as parseEnvelope
+// does. Non-JSON lines are skipped; a missing result event is an error.
+func parseStream(output []byte) (*RunResult, error) {
+	var calls []ToolCall
+	idx := map[string]int{} // tool_use id -> index in calls
+	var final *claudeEnvelope
+
+	sc := bufio.NewScanner(bytes.NewReader(output))
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev streamEvent
+		if json.Unmarshal(line, &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "assistant":
+			for _, c := range ev.Message.Content {
+				if c.Type != "tool_use" {
+					continue
+				}
+				idx[c.ID] = len(calls)
+				calls = append(calls, ToolCall{Name: c.Name, Input: append(json.RawMessage(nil), c.Input...)})
+			}
+		case "user":
+			for _, c := range ev.Message.Content {
+				if c.Type != "tool_result" || !c.IsError {
+					continue
+				}
+				if i, ok := idx[c.ToolUseID]; ok {
+					calls[i].IsError = true
+				}
+			}
+		case "result":
+			env := ev.claudeEnvelope
+			final = &env
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("reading claude stream output: %w", err)
+	}
+	if final == nil {
+		return nil, fmt.Errorf("claude stream output had no result event")
+	}
+	if final.IsError {
+		return nil, &envelopeResultError{msg: fmt.Sprintf("claude returned error: %s", final.Result)}
+	}
+	return &RunResult{
+		Result:    final.Result,
+		SessionID: final.SessionID,
+		CostUSD:   final.CostUSD,
+		ToolCalls: calls,
 	}, nil
 }

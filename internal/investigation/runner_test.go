@@ -332,3 +332,47 @@ func TestRunner_RequestModelOverride(t *testing.T) {
 		t.Errorf("default: got model %q", got)
 	}
 }
+
+func TestRunner_AttachesTraceAndSetsTraceTools(t *testing.T) {
+	mock := &agent.MockProvider{RunResult: &agent.RunResult{
+		Result:    validFindingsJSON(),
+		CostUSD:   0.5,
+		Duration:  10 * time.Second,
+		ToolCalls: []agent.ToolCall{{Name: "Read"}, {Name: "mcp__sentry__get_issue_details", IsError: true}},
+	}}
+	r := NewRunner(mock, "claude-x", "", nil, nil, nil)
+	f, err := r.Run(context.Background(), Request{Text: "x", Repo: testRepo()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mock.LastRunOpts().TraceTools {
+		t.Error("TraceTools must be set")
+	}
+	if f.Trace == nil || f.Trace.ToolCalls != 2 || f.Trace.ToolErrors != 1 || f.Trace.Model != "claude-x" {
+		t.Errorf("trace: %+v", f.Trace)
+	}
+}
+
+func TestBuildPrompt_IncidentRequiresSolutionAndBlockers(t *testing.T) {
+	p := buildPrompt(Request{Text: "x", Incident: true})
+	for _, s := range []string{
+		`"blockers"`,
+		"always fill proposed_solution",
+		"fill blockers",
+		"kind log (log group", "metric (namespace/metric)", "query (Metabase", "analytics (PostHog",
+		`"kind": "log"`,
+	} {
+		if !strings.Contains(p, s) {
+			t.Errorf("incident prompt missing %q", s)
+		}
+	}
+}
+
+func TestBuildPrompt_NoSeerRule(t *testing.T) {
+	for _, inc := range []bool{false, true} {
+		p := buildPrompt(Request{Text: "x", SentryRefs: []string{"PROJ-1"}, Incident: inc})
+		if strings.Contains(p, "Seer") {
+			t.Errorf("prompt (incident=%v) mentions Seer", inc)
+		}
+	}
+}

@@ -106,6 +106,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (*Findings, error) {
 		AdditionalDirs:  additionalDirs,
 		MCPConfigPath:   r.mcpConfigPath,
 		AllowedMCPTools: r.allowedMCPTools,
+		TraceTools:      true,
 	}
 
 	slog.Debug("running investigation", "model", model, "repo", req.Repo.Name)
@@ -120,6 +121,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (*Findings, error) {
 		return nil, fmt.Errorf("parse investigation findings: %w", err)
 	}
 	findings.RepoSyncFailed = syncFailed
+	findings.Trace = BuildTrace(result.ToolCalls, result.Duration, result.CostUSD, model)
 
 	// ParseFindings only extracts file paths from the parsed JSON's own
 	// problem/root_cause/reasoning fields. The full raw transcript often

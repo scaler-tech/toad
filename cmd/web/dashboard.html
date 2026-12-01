@@ -353,6 +353,11 @@
       <div id="sys-mcp-health"></div>
     </div>
 
+    <div class="card" style="margin-bottom:16px" id="sys-incident-card" hidden>
+      <h3>Incidents (7 days)</h3>
+      <div id="sys-incident"></div>
+    </div>
+
     <div class="card" style="margin-bottom:16px">
       <h3>Channels <span class="subnote" style="text-transform:none;letter-spacing:0" id="ch-summary"></span></h3>
       <input type="text" id="ch-filter" class="ch-filter" placeholder="Filter channels…" autocomplete="off">
@@ -882,6 +887,21 @@
             <div class="kv"><span></span>${checked}</div>`;
         }).join("")
       : `<p class="subnote">No MCP health data yet (no MCP servers configured, or the daemon has not finished its first probe).</p>`;
+
+    // Incident handling — present only when incident.mode is not off.
+    const inc = d.incident;
+    $("#sys-incident-card").hidden = !inc;
+    if (inc) {
+      const pct = inc.filed ? ` (${Math.round(100*inc.delegated/inc.filed)}%)` : "";
+      const src = Object.entries(inc.sources||{}).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
+      $("#sys-incident").innerHTML =
+        `<div class="kv"><span>Filed</span><b>${num(inc.filed)}</b></div>
+         <div class="kv"><span>Delegated to Biome</span><b>${num(inc.delegated)}${pct}</b></div>
+         <div class="kv"><span>Not delegated</span><b>${num(inc.not_delegated)}</b></div>
+         <div class="kv"><span>Fallback (no analysis)</span><b>${num(inc.fallback)}</b></div>
+         <div class="kv"><span>Investigations without tools</span><b>${num(inc.no_tools)}</b></div>
+         <div class="kv"><span>Source usage</span><span class="val-mono" style="white-space:normal;overflow-wrap:anywhere;text-align:right">${src.length?src.map(([n,c])=>`${esc(n)} ${num(c)}`).join(" · "):"-"}</span></div>`;
+    }
 
     renderChannels(d);
   }

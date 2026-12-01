@@ -168,3 +168,36 @@ func TestComposeBody_NoAgentNotesWithoutFileEvidence(t *testing.T) {
 		t.Errorf("no agent notes block expected without file evidence, got:\n%s", got)
 	}
 }
+
+func TestComposeBody_BiomeAndInvestigationSections(t *testing.T) {
+	f := investigation.Findings{
+		Problem:    "p",
+		OwnerNote:  "a@b.c — code ownership",
+		Delegation: &investigation.DelegationNote{Agent: "Biome", Reasons: []string{"r1", "r2"}},
+		Blockers:   []string{"b1"},
+		Trace: &investigation.Trace{
+			Sources:    []investigation.SourceUsage{{Name: "code", Calls: 3, Tools: []string{"Read", "Grep"}}},
+			ToolCalls:  3,
+			DurationMS: 30000,
+		},
+	}
+	got := ComposeBody(f, "", "")
+	want := "## Owner\n\na@b.c — code ownership\n\n" +
+		"## Biome\n\nNot delegated. Reasons:\n- r1\n- r2\n\n" +
+		"## Open questions for the owner\n\n- b1\n\n" +
+		"## How toad investigated\n\n" + f.Trace.Summary() + "\n- code: 3 calls — tools: Read, Grep"
+	if !strings.Contains(got, want) {
+		t.Errorf("body:\n%s\nwant contains:\n%s", got, want)
+	}
+	f.Delegation = &investigation.DelegationNote{Delegated: true, Agent: "Biome"}
+	if got := ComposeBody(f, "", ""); !strings.Contains(got, "## Biome\n\nDelegated to Biome. It will open a PR.\n") {
+		t.Errorf("delegated body:\n%s", got)
+	}
+}
+
+func TestComposeBody_DelegationHeadingFallsBackWhenAgentEmpty(t *testing.T) {
+	f := investigation.Findings{Problem: "p", Delegation: &investigation.DelegationNote{Reasons: []string{"r"}}}
+	if got := ComposeBody(f, "", ""); !strings.Contains(got, "## Delegation\n\nNot delegated.") {
+		t.Errorf("body:\n%s", got)
+	}
+}

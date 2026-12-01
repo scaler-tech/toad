@@ -28,6 +28,7 @@ import (
 	"github.com/scaler-tech/toad/internal/issuetracker"
 	"github.com/scaler-tech/toad/internal/owner"
 	islack "github.com/scaler-tech/toad/internal/slack"
+	"github.com/scaler-tech/toad/internal/state"
 	"github.com/scaler-tech/toad/internal/ticket"
 )
 
@@ -35,12 +36,30 @@ import (
 // Sentry issue) against concurrent duplicate incident investigations.
 const incidentClaimScope = "incident"
 
-const incidentRateLimitedReply = ":warning: Too many alerts this hour — I did not investigate this one. Mention me to investigate it."
+// incidentQueuedReply is posted in the alert's thread when the hourly limit
+// is full and the alert waits for a free slot.
+const incidentQueuedReply = ":hourglass: Many alerts this hour. This alert is queued. I will investigate it when a slot is free."
 
-// incidentInvestigationFailedReply is posted (with the CTA) when the
-// incident investigation itself errors; the detailed error goes to the log
-// only, never to Slack.
-const incidentInvestigationFailedReply = ":warning: Investigation failed — see toad logs. Use the button to file a ticket anyway."
+// incidentRestartDropReply replaces silence when shutdown drops an alert.
+const incidentRestartDropReply = ":warning: toad restarted before it handled this alert. Mention me to investigate it."
+
+// Thread status texts for an incident alert.
+const (
+	incidentRunningStatus = "Investigating incident..."
+	incidentQueuedStatus  = "Queued — waiting for a free slot..."
+)
+
+// incidentFallbackReplyPrefix heads the reply for a ticket filed without an
+// analysis (the investigation failed or timed out, or the queue wait ran
+// out). The detailed error goes to the log only, never to Slack.
+const incidentFallbackReplyPrefix = ":warning: I could not analyze this alert, so I filed it without an analysis."
+
+// incidentQueueMax is how long a rate-limited alert waits for a slot before
+// it is filed without an analysis.
+const incidentQueueMax = 6 * time.Hour
+
+// incidentFallbackTitleMax caps the alert's first line in a fallback title.
+const incidentFallbackTitleMax = 120
 
 // incidentShadowRepeatReply answers an alert whose guard key was already
 // analyzed in shadow mode within incidentShadowMemoryTTL.
@@ -178,6 +197,48 @@ func (r *rateLimiter) Allow() bool {
 	return true
 }
 
+// Wait blocks until a slot is free (and takes it), polling once per minute
+// via sleep. It returns false when max has passed or ctx is done first. A nil
+// or unlimited limiter never waits.
+func (r *rateLimiter) Wait(ctx context.Context, max time.Duration, sleep func(time.Duration)) bool {
+	var waited time.Duration
+	for {
+		// Check ctx before Allow, so a wait canceled during sleep does not
+		// take a slot it will not use.
+		if ctx.Err() != nil {
+			return false
+		}
+		if r.Allow() {
+			return true
+		}
+		if waited >= max {
+			return false
+		}
+		step := min(time.Minute, max-waited)
+		sleep(step)
+		waited += step
+	}
+}
+
+// ctxSleep is the production queue sleep: it sleeps for d, but returns at
+// once when ctx is done, so a queued alert never delays shutdown.
+func ctxSleep(ctx context.Context) func(time.Duration) {
+	return func(d time.Duration) {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+}
+
+// queueTimeoutCause is the fallback cause when no slot frees within
+// incidentQueueMax.
+func queueTimeoutCause() string {
+	return fmt.Sprintf("no investigation slot was free for %d hours", int(incidentQueueMax.Hours()))
+}
+
 // incidentOutcome is runIncident's Slack-free result: the reply to post in
 // the alert's thread, and whether to show the "Create Linear ticket" CTA.
 type incidentOutcome struct {
@@ -223,22 +284,43 @@ func incidentFiles(f *investigation.Findings) []string {
 }
 
 // delegateEligible reports whether an incident ticket may also be handed to
-// the delegate agent (Biome): delegation enabled, Sentry-corroborated (call
-// after enforceCorroboration), feasible, confident, with a concrete proposed
-// solution and at least one file-evidence ref that exists as a regular file
-// inside repoPath (the resolved repo). Every gate but that stat check is
+// the delegate agent (Biome). See delegationDecision for the gates.
+func delegateEligible(f investigation.Findings, cfg config.DelegateConfig, repoPath string) bool {
+	ok, _ := delegationDecision(f, cfg, repoPath)
+	return ok
+}
+
+// delegationDecision decides whether an incident ticket may also be handed
+// to the delegate agent (Biome): delegation enabled, Sentry-corroborated
+// (call after enforceCorroboration), feasible, confident, with a concrete
+// proposed solution and at least one file-evidence ref that exists as a
+// regular file inside repoPath (the resolved repo). When it says no, it
+// returns every reason that applies. Every gate but that stat check is
 // model-reported, so Biome's own readiness gate and PR review stay the
 // real controls.
-func delegateEligible(f investigation.Findings, cfg config.DelegateConfig, repoPath string) bool {
-	if !cfg.Enabled || len(f.SentryIssueIDs) == 0 || !f.Feasible || f.Confidence < cfg.MinConfidence {
-		return false
+func delegationDecision(f investigation.Findings, cfg config.DelegateConfig, repoPath string) (bool, []string) {
+	var reasons []string
+	if !cfg.Enabled || cfg.Agent == "" {
+		reasons = append(reasons, "delegation is turned off")
+	}
+	if len(f.SentryIssueIDs) == 0 {
+		reasons = append(reasons, "the alert has no Sentry issue to check the fix against")
+	}
+	if !f.Feasible {
+		reasons = append(reasons, "the analysis did not confirm a root cause")
+	}
+	if f.Confidence < cfg.MinConfidence {
+		reasons = append(reasons, fmt.Sprintf("confidence %.2f is below %.2f", f.Confidence, cfg.MinConfidence))
 	}
 	if strings.TrimSpace(f.ProposedSolution) == "" {
-		return false
+		reasons = append(reasons, "there is no proposed solution")
 	}
-	return slices.ContainsFunc(f.Evidence, func(e investigation.Evidence) bool {
+	if !slices.ContainsFunc(f.Evidence, func(e investigation.Evidence) bool {
 		return e.Kind == "file" && repoFileExists(repoPath, lineSuffixRe.ReplaceAllString(e.Ref, ""))
-	})
+	}) {
+		reasons = append(reasons, "no cited code file exists in the repo")
+	}
+	return len(reasons) == 0, reasons
 }
 
 // repoFileExists reports whether ref (repo-relative, or absolute) names a
@@ -284,13 +366,13 @@ func withinDir(dir, path string) bool {
 // incidentAssignees is who an incident ticket goes to: the picked owner, if
 // any, plus the delegate agent when the findings qualify. With no human owner
 // an eligible ticket is still delegated (assignees = [agent]).
-func incidentAssignees(d owner.Decision, deps flowDeps, f *investigation.Findings, repoPath string) []string {
+func incidentAssignees(d owner.Decision, f *investigation.Findings) []string {
 	var out []string
 	if d.Method != owner.MethodNone && d.Email != "" {
 		out = append(out, d.Email)
 	}
-	if f != nil && delegateEligible(*f, deps.incident.Delegate, repoPath) && deps.incident.Delegate.Agent != "" {
-		out = append(out, deps.incident.Delegate.Agent)
+	if f != nil && f.Delegation != nil && f.Delegation.Delegated {
+		out = append(out, f.Delegation.Agent)
 	}
 	return out
 }
@@ -348,18 +430,49 @@ func alreadyTrackedIncident(ctx context.Context, deps flowDeps, msg *islack.Inco
 	return ":repeat: Already tracked: " + url
 }
 
+// fallbackFindings stands in for an analysis toad could not make (the
+// investigation failed or timed out, or the queue wait ran out), so the alert
+// is still filed and owned. cause is a short, log-free reason.
+func fallbackFindings(msg *islack.IncomingMessage, cause string) *investigation.Findings {
+	title := firstLine(msg.Text)
+	if r := []rune(title); len(r) > incidentFallbackTitleMax {
+		title = string(r[:incidentFallbackTitleMax])
+	}
+	return &investigation.Findings{
+		Title:    "Alert: " + title,
+		Problem:  msg.Text,
+		Feasible: false,
+		Blockers: []string{"toad could not analyze this alert: " + cause + ". Check the alert and the logs manually."},
+	}
+}
+
+// investigationFailureCause is the fallback-ticket cause for an investigation
+// error: timed out or failed, never the raw error text.
+func investigationFailureCause(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "timed out") {
+		return "the investigation timed out"
+	}
+	return "the investigation failed"
+}
+
 // runIncident is the Slack-free core of the incident flow. It returns nil
-// (post nothing) when the post is a recovery notice ("RESOLVED", "OK", ...)
-// or when a concurrent incident run already holds the guard for this alert
-// or Sentry issue.
+// (post nothing) when the post is a recovery notice ("RESOLVED", "OK", ...),
+// when a concurrent incident run already holds the guard for this alert or
+// Sentry issue, or when ctx ends while the alert is queued.
 //
 // The caller (incidentRoute) only routes allowlisted-bot posts here, so the
 // post's own Sentry refs are genuine corroboration (see
 // isSentryCorroborated); they drive the dedup guard and the ticket key. An
 // alert without a trusted Sentry ref is guarded by incidentAlertKey, so
 // repeats of the same alert text from the same bot share one guard.
+//
+// Every alert that is not a repeat ends in a ticket (live) or an analysis
+// (shadow): when the hourly limit is full the alert is queued (notify posts
+// incidentQueuedReply at once) for up to incidentQueueMax, and when the
+// investigation fails or the queue wait runs out, fallbackFindings is filed
+// with the same owner and delegation code. notify may be nil.
 func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.IncidentChannel, channelName string,
-	deps flowDeps, issueDetails []issuetracker.IssueDetails) *incidentOutcome {
+	deps flowDeps, issueDetails []issuetracker.IssueDetails, notify func(string)) *incidentOutcome {
 	if incidentRecoveryRe.MatchString(firstLine(msg.Text)) {
 		slog.Info("incident: recovery post, ignoring", "channel", channelName, "bot", msg.BotID)
 		return nil
@@ -398,42 +511,87 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 	}
 
 	// Rate-limit investigations, not dedup hits: an alert storm for one
-	// already-tracked Sentry issue must not use up the hour's budget.
+	// already-tracked Sentry issue must not use up the hour's budget. A
+	// rate-limited alert waits in the queue with its claim held, so a repeat
+	// delivery meanwhile skips instead of queuing twice.
+	summary := firstLine(msg.Text)
+	// fallbackCause is set when toad files without an analysis.
+	fallbackCause := ""
 	if !deps.incidentLimit.Allow() {
 		incrementMetric(deps.stateManager.DB(), "incident_rate_limited")
-		slog.Warn("incident: rate limited, not investigating", "channel", channelName, "guard", guard)
-		return &incidentOutcome{ReplyText: incidentRateLimitedReply}
+		slog.Warn("incident: rate limited, queuing", "channel", channelName, "guard", guard)
+		if notify != nil {
+			notify(incidentQueuedReply)
+		}
+		if deps.incidentStatus != nil {
+			deps.incidentStatus(incidentQueuedStatus)
+		}
+		sleep := deps.incidentSleep
+		if sleep == nil {
+			sleep = ctxSleep(ctx)
+		}
+		waited := deps.incidentLimit.Wait(ctx, incidentQueueMax, sleep)
+		if deps.incidentStatus != nil {
+			deps.incidentStatus(incidentRunningStatus)
+		}
+		switch {
+		case waited:
+			if reply := alreadyTrackedIncident(ctx, deps, msg, sentryRefs, threadTS); reply != "" {
+				return &incidentOutcome{ReplyText: reply}
+			}
+		case ctx.Err() != nil:
+			slog.Warn("incident: shutting down while queued, dropping alert", "guard", guard)
+			return &incidentOutcome{ReplyText: incidentRestartDropReply}
+		default:
+			slog.Error("incident: no slot free in the queue time, filing without an analysis",
+				"guard", guard, "max", incidentQueueMax)
+			fallbackCause = queueTimeoutCause()
+		}
 	}
 
 	repo := deps.resolver.Resolve("", nil)
-	if repo == nil {
-		return &incidentOutcome{ReplyText: ":x: Incident investigation failed: could not resolve a repo", ShowCTA: true}
+	if repo == nil && fallbackCause == "" {
+		slog.Error("incident: could not resolve a repo, filing without an analysis", "guard", guard)
+		fallbackCause = "no repo is configured"
 	}
 
-	timeout := time.Duration(deps.incident.TimeoutMin) * time.Minute
-	if timeout <= 0 {
-		timeout = deps.investigateTimeout
-	}
-	summary := firstLine(msg.Text)
-	req := investigation.Request{
-		Text:          msg.Text,
-		ThreadContext: msg.ThreadContext,
-		Category:      categoryBug,
-		Summary:       summary,
-		ChannelName:   channelName,
-		SentryRefs:    msg.SentryRefs,
-		TicketContext: buildTicketContextBlock(issueDetails),
-		Repo:          repo,
-		Timeout:       timeout,
-		Model:         deps.incident.Model,
-		Incident:      true,
-	}
-	req.DataSources, req.Unavailable = deps.sources()
+	var findings *investigation.Findings
+	if fallbackCause == "" {
+		timeout := time.Duration(deps.incident.TimeoutMin) * time.Minute
+		if timeout <= 0 {
+			timeout = deps.investigateTimeout
+		}
+		req := investigation.Request{
+			Text:          msg.Text,
+			ThreadContext: msg.ThreadContext,
+			Category:      categoryBug,
+			Summary:       summary,
+			ChannelName:   channelName,
+			SentryRefs:    msg.SentryRefs,
+			TicketContext: buildTicketContextBlock(issueDetails),
+			Repo:          repo,
+			Timeout:       timeout,
+			Model:         deps.incident.Model,
+			Incident:      true,
+		}
+		req.DataSources, req.Unavailable = deps.sources()
 
-	findings, err := runInvestigation(ctx, deps.investRunner, deps.incidentSem, req)
-	if err != nil {
-		slog.Error("incident investigation failed", "error", err, "summary", summary, "guard", guard)
-		return &incidentOutcome{ReplyText: incidentInvestigationFailedReply, ShowCTA: true}
+		var err error
+		findings, err = runInvestigation(ctx, deps.investRunner, deps.incidentSem, req)
+		if ctx.Err() != nil {
+			// Shutdown during the investigation (or while waiting for the
+			// incident slot): filing with a canceled ctx would fail too.
+			slog.Warn("incident: shutting down during the investigation, dropping alert", "guard", guard)
+			return &incidentOutcome{ReplyText: incidentRestartDropReply}
+		}
+		if err != nil {
+			slog.Error("incident investigation failed, filing without an analysis",
+				"error", err, "summary", summary, "guard", guard)
+			fallbackCause = investigationFailureCause(err)
+		}
+	}
+	if fallbackCause != "" {
+		findings = fallbackFindings(msg, fallbackCause)
 	}
 
 	enforceCorroboration(findings, corroborated, sentryRefs)
@@ -458,6 +616,16 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 		findings.OwnerNote = decision.Email + " — " + decision.Reason
 	}
 
+	// A fallback is never delegated: it is not feasible, so the decision
+	// always says no and lists why.
+	delegated, delegationReasons := delegationDecision(*findings, deps.incident.Delegate, repoPath)
+	if fallbackCause != "" {
+		delegated, delegationReasons = false, []string{"toad could not analyze this alert"}
+	}
+	findings.Delegation = &investigation.DelegationNote{
+		Delegated: delegated, Agent: deps.incident.Delegate.Agent, Reasons: delegationReasons,
+	}
+
 	recordID := generateInvestigationID()
 	saveInvestigationRecord(deps.stateManager.DB(), recordID, threadTS, msg.Channel, findings)
 
@@ -466,30 +634,70 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 		if who == "" {
 			who = "nobody"
 		}
-		reply := fmt.Sprintf(":mag: Shadow mode — not filed.\n\n%s\n\n*Would assign:* %s (%s)",
-			findings.Reasoning, who, decision.Reason)
-		if delegateEligible(*findings, deps.incident.Delegate, repoPath) && deps.incident.Delegate.Agent != "" {
-			reply += "\n*Would delegate:* " + deps.incident.Delegate.Agent
+		analysis := findings.Reasoning
+		if fallbackCause != "" {
+			analysis = ":warning: " + findings.Blockers[0]
 		}
-		deps.incidentMemory.Remember(guard, "", incidentShadowMemoryTTL)
+		reply := fmt.Sprintf(":mag: Shadow mode — not filed.\n\n%s\n\n*Would assign:* %s (%s)",
+			analysis, who, decision.Reason)
+		reply += "\n" + delegationReplyLine(findings.Delegation, true)
+		// A fallback is not an analysis: do not remember it, so a repeat
+		// alert is analyzed again.
+		if fallbackCause == "" {
+			deps.incidentMemory.Remember(guard, "", incidentShadowMemoryTTL)
+		}
 		return &incidentOutcome{ReplyText: reply}
 	}
 
-	findings.LinearResolvedAssignees = incidentAssignees(decision, deps, findings, repoPath)
+	findings.LinearResolvedAssignees = incidentAssignees(decision, findings)
 	res, err := deps.ticketEngine.FileOrUpdate(ctx, *findings, msg.Channel, threadTS, recordID, ticket.SourceIncident)
 	if err != nil {
 		slog.Error("incident ticket filing failed", "error", err, "summary", summary)
-		return &incidentOutcome{
-			ReplyText: fmt.Sprintf(":x: I investigated but couldn't file a ticket: %s\n\n%s", err.Error(), findings.Reasoning),
-			ShowCTA:   true,
+		reply := fmt.Sprintf(":x: I investigated but couldn't file a ticket: %s\n\n%s", err.Error(), findings.Reasoning)
+		if fallbackCause != "" {
+			reply = ":x: I could not analyze this alert, and I could not file a ticket: " + err.Error()
 		}
+		return &incidentOutcome{ReplyText: reply, ShowCTA: true}
 	}
 	// Sentry alerts dedup through the ticket index; a non-Sentry alert's
 	// ticket is keyed on its own thread, so remember it here instead.
 	if len(sentryRefs) == 0 && res != nil && res.Ref != nil && res.Ref.URL != "" {
 		deps.incidentMemory.Remember(guard, res.Ref.URL, incidentLiveMemoryTTL)
 	}
-	return &incidentOutcome{ReplyText: composeIncidentFiledReply(*findings, res, decision)}
+	if res == nil || !res.AlreadyExisted {
+		countIncidentFiled(deps.stateManager.DB(), findings, fallbackCause != "")
+	}
+	reply := composeIncidentFiledReply(*findings, res, decision)
+	if fallbackCause != "" && (res == nil || !res.AlreadyExisted) {
+		reply = incidentFallbackReplyPrefix + "\n\n" + strings.TrimRight(reply, "\n")
+	}
+	return &incidentOutcome{ReplyText: reply}
+}
+
+// countIncidentFiled records the per-ticket incident counters for a newly
+// filed ticket. A fallback run has no Trace, so it counts no source or
+// no-tools metrics; fallback adds the fallback counter.
+func countIncidentFiled(db *state.DB, f *investigation.Findings, fallback bool) {
+	incrementMetric(db, "incident_filed")
+	if fallback {
+		incrementMetric(db, "incident_fallback")
+	}
+	if f.Delegation != nil && f.Delegation.Delegated {
+		incrementMetric(db, "incident_delegated")
+	} else {
+		incrementMetric(db, "incident_not_delegated")
+	}
+	if f.Trace == nil {
+		return
+	}
+	if f.Trace.ToolCalls == 0 {
+		incrementMetric(db, "incident_no_tools")
+	}
+	for _, s := range f.Trace.Sources {
+		if s.Calls > 0 {
+			incrementMetric(db, "incident_source:"+s.Name)
+		}
+	}
 }
 
 // composeIncidentFiledReply renders the live-mode reply for FileOrUpdate's
@@ -517,7 +725,21 @@ func composeIncidentFiledReply(f investigation.Findings, res *ticket.FileResult,
 	if d.Method == owner.MethodNone || d.Email == "" {
 		ownerLine = "\n_no owner: " + d.Reason + "_"
 	}
-	return fmt.Sprintf(":rotating_light: Filed %s — *%s*\n\n%s", url, title, f.Reasoning) + assigneeReplySuffix(ref) + ownerLine
+	var extra strings.Builder
+	if f.Delegation != nil {
+		extra.WriteString("\n" + delegationReplyLine(f.Delegation, false))
+	}
+	if len(f.Blockers) > 0 {
+		extra.WriteString("\nBlockers:")
+		for _, bl := range f.Blockers[:min(len(f.Blockers), 3)] {
+			extra.WriteString("\n• " + bl)
+		}
+	}
+	if f.Trace != nil {
+		extra.WriteString("\n*How I investigated:* " + f.Trace.Summary())
+	}
+	return fmt.Sprintf(":rotating_light: Filed %s — *%s*", url, title) + assigneeReplySuffix(ref) + ownerLine +
+		extra.String() + "\n\n" + f.Reasoning
 }
 
 // handleIncident is the thin Slack wrapper around runIncident: thread status,
@@ -526,13 +748,19 @@ func composeIncidentFiledReply(f investigation.Findings, res *ticket.FileResult,
 func handleIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.IncidentChannel, slackClient *islack.Client,
 	deps flowDeps, channelName string) {
 	threadTS := msg.ThreadTS()
-	slackClient.SetStatus(msg.Channel, threadTS, "Investigating incident...")
+	slackClient.SetStatus(msg.Channel, threadTS, incidentRunningStatus)
 	defer slackClient.ClearStatus(msg.Channel, threadTS)
+	deps.incidentStatus = func(text string) { slackClient.SetStatus(msg.Channel, threadTS, text) }
 
 	var issueDetails []issuetracker.IssueDetails
 	msg.ThreadContext, issueDetails = enrichWithIssueDetails(ctx, deps.tracker, msg.Text, msg.ThreadContext)
 
-	out := runIncident(ctx, msg, ch, channelName, deps, issueDetails)
+	notify := func(text string) {
+		if _, err := slackClient.ReplyWithOptionalCTA(msg.Channel, threadTS, text, false); err != nil {
+			slog.Warn("incident notice failed", "error", err)
+		}
+	}
+	out := runIncident(ctx, msg, ch, channelName, deps, issueDetails, notify)
 	if out == nil {
 		return
 	}
@@ -558,4 +786,24 @@ func newIncidentOwnerPicker(cfg config.OwnersConfig, tracker issuetracker.Tracke
 		return st.AssigneeEmail, nil
 	}
 	return owner.NewPicker(cfg, owner.ExecGitLog, lookup, tracker.SearchIssues, store, time.Now)
+}
+
+// delegationReplyLine is the one-line Slack text for the delegation
+// decision. would selects the shadow-mode wording.
+func delegationReplyLine(d *investigation.DelegationNote, would bool) string {
+	agentName := d.Agent
+	if agentName == "" {
+		agentName = "the delegate agent"
+	}
+	reasons := strings.Join(d.Reasons, "; ")
+	switch {
+	case d.Delegated && would:
+		return "Would delegate to " + agentName + "."
+	case d.Delegated:
+		return ":robot_face: Delegated to " + agentName + " — it will open a PR."
+	case would:
+		return "Would not delegate to " + agentName + ": " + reasons
+	default:
+		return ":hand: Not delegated to " + agentName + ": " + reasons
+	}
 }

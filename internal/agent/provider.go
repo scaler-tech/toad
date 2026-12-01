@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type RunOpts struct {
 	AllowedBashCommands []string // bash command prefixes allowed in read-only mode (e.g. ["gh"])
 	MCPConfigPath       string   // path to an MCP config file; emits --mcp-config <path> --strict-mcp-config
 	AllowedMCPTools     []string // MCP tool names appended to --allowedTools (e.g. "mcp__sentry__*")
+	TraceTools          bool     // emit stream-json and record every tool call in RunResult.ToolCalls
 	DeniedReadPaths     []string // absolute directory paths the agent may never Read from, regardless of Permissions (e.g. the toad home dir, where the MCP bearer token lives)
 }
 
@@ -43,6 +45,14 @@ type RunResult struct {
 	SessionID string
 	CostUSD   float64
 	Duration  time.Duration
+	ToolCalls []ToolCall // nil unless RunOpts.TraceTools was set
+}
+
+// ToolCall is one tool invocation the agent made during a traced run.
+type ToolCall struct {
+	Name    string
+	Input   json.RawMessage
+	IsError bool
 }
 
 // Provider is the interface that agent backends must implement.

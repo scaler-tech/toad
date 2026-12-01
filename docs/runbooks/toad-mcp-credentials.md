@@ -297,3 +297,5 @@ Verify:
 - Stop one dependency (for example edit a key to be wrong), wait up to about 16 minutes (next 15-minute probe plus the 60-second confirming re-probe), and confirm an alert in `mcp_alert_channel`. Restore it and confirm the recovery message.
 
 Rotation: health is re-probed at start and every 15 minutes, and a server only turns red after two failed probes in a row (the second is a re-probe 60 seconds after the first failure), so an expired or revoked credential shows red and alerts within about 16 minutes.
+
+Usage visibility: incident tickets list the tools used per source under "How toad investigated", and the dashboard System tab counts sources used over 7 days. A source that is never used is a signal to check its `hint`.

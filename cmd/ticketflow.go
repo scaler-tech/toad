@@ -226,6 +226,12 @@ type flowDeps struct {
 	// non-Sentry live filings) so repeats are not re-investigated. nil =
 	// remember nothing.
 	incidentMemory *incidentMemory
+	// incidentSleep is how a queued incident alert waits for a rate-limit
+	// slot. nil = a ctx-aware sleep (ctxSleep); tests inject a fake.
+	incidentSleep func(time.Duration)
+	// incidentStatus sets the alert's thread status (queued/investigating).
+	// Nil means no status updates.
+	incidentStatus func(string)
 }
 
 // sources is the nil-safe accessor for dataSources.

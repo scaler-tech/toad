@@ -1,6 +1,7 @@
 package ticket
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/scaler-tech/toad/internal/investigation"
@@ -33,6 +34,9 @@ func ComposeBody(f investigation.Findings, slackPermalink, investigationID strin
 	writeTextSection(&b, "Proposed solution", f.ProposedSolution)
 	writeTextSection(&b, "Impact", f.Impact)
 	writeTextSection(&b, "Owner", f.OwnerNote)
+	writeTextSection(&b, delegationHeading(f), composeDelegation(f))
+	writeListSection(&b, "Open questions for the owner", f.Blockers, "- ")
+	writeTextSection(&b, "How toad investigated", composeTraceSection(f))
 	writeListSection(&b, "Scope", f.Scope, "- ")
 	writeListSection(&b, "Non-goals", f.NonGoals, "- ")
 	writeListSection(&b, "Acceptance criteria", f.AcceptanceCriteria, "- [ ] ")
@@ -186,4 +190,48 @@ func writeListSection(b *strings.Builder, header string, items []string, bulletP
 	for _, item := range items {
 		b.WriteString(bulletPrefix + item + "\n")
 	}
+}
+
+// delegationHeading is the section heading: the configured agent's name.
+func delegationHeading(f investigation.Findings) string {
+	if f.Delegation != nil && f.Delegation.Agent != "" {
+		return f.Delegation.Agent
+	}
+	return "Delegation"
+}
+
+// composeDelegation renders the delegation decision, in the configured
+// agent's name. Empty when no decision was recorded.
+func composeDelegation(f investigation.Findings) string {
+	d := f.Delegation
+	if d == nil {
+		return ""
+	}
+	if d.Delegated {
+		return "Delegated to " + d.Agent + ". It will open a PR."
+	}
+	out := "Not delegated."
+	if len(d.Reasons) > 0 {
+		out += " Reasons:"
+		for _, r := range d.Reasons {
+			out += "\n- " + r
+		}
+	}
+	return out
+}
+
+// composeTraceSection renders the trace summary and one bullet per source.
+// Empty when there is no trace (for example an old record).
+func composeTraceSection(f investigation.Findings) string {
+	if f.Trace == nil {
+		return ""
+	}
+	out := f.Trace.Summary()
+	for _, s := range f.Trace.Sources {
+		out += fmt.Sprintf("\n- %s: %d calls", s.Name, s.Calls)
+		if len(s.Tools) > 0 {
+			out += " — tools: " + strings.Join(s.Tools, ", ")
+		}
+	}
+	return out
 }

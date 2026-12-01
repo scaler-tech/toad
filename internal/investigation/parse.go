@@ -69,6 +69,8 @@ func ParseFindings(resultText string) (*Findings, error) {
 		return nil, errors.New("no valid JSON with a feasible field found in result text")
 	}
 
+	findings.Trace = nil // toad-owned; never trust model output for it
+
 	// FilesFound is always derived from the free-text fields, not read
 	// directly off the JSON — the agent narrates file paths in prose far
 	// more reliably than it lists them out as a structured array.

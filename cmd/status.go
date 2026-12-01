@@ -128,6 +128,7 @@ type apiResponse struct {
 	Series             *apiSeries          `json:"series,omitempty"`
 	Channels           []apiChannel        `json:"channels,omitempty"`
 	MCPHealth          []apiMCPHealth      `json:"mcp_health,omitempty"`
+	Incident           *apiIncidentStats   `json:"incident,omitempty"`
 	LinearAppConnected bool                `json:"linear_app_connected"`
 	AutoUpdate         bool                `json:"auto_update"`
 	AutoRestarting     bool                `json:"auto_restarting,omitempty"`
@@ -319,6 +320,51 @@ type apiSeries struct {
 	IntakeDaily  []int `json:"intake_daily"`
 	QAHourly     []int `json:"qa_hourly"`
 	QADaily      []int `json:"qa_daily"`
+}
+
+// apiIncidentStats sums the incident counters over the last Days days.
+type apiIncidentStats struct {
+	Days         int            `json:"days"`
+	Filed        int            `json:"filed"`
+	Delegated    int            `json:"delegated"`
+	NotDelegated int            `json:"not_delegated"`
+	Fallback     int            `json:"fallback"`
+	NoTools      int            `json:"no_tools"`
+	Sources      map[string]int `json:"sources"`
+}
+
+// incidentStatsDays is the window of the dashboard's incident card.
+const incidentStatsDays = 7
+
+func sumInts(v []int) int {
+	n := 0
+	for _, x := range v {
+		n += x
+	}
+	return n
+}
+
+// buildIncidentStats sums the incident metrics. Source names come from the
+// configured MCP servers plus the built-in code and shell sources.
+func buildIncidentStats(db *state.DB, cfg *config.Config, now time.Time) *apiIncidentStats {
+	sum := func(name string) int { return sumInts(db.MetricSeriesDaily(name, incidentStatsDays, now)) }
+	st := &apiIncidentStats{
+		Days:         incidentStatsDays,
+		Filed:        sum("incident_filed"),
+		Delegated:    sum("incident_delegated"),
+		NotDelegated: sum("incident_not_delegated"),
+		Fallback:     sum("incident_fallback"),
+		NoTools:      sum("incident_no_tools"),
+		Sources:      map[string]int{},
+	}
+	names := []string{"code", "shell"}
+	for name := range cfg.Agent.MCPServers {
+		names = append(names, name)
+	}
+	for _, name := range names {
+		st.Sources[name] = sum("incident_source:" + name)
+	}
+	return st
 }
 
 // apiMCPHealth is one MCP server's last health probe, as published by the
@@ -764,6 +810,10 @@ func apiDataHandler(db *state.DB, cfg *config.Config) http.HandlerFunc {
 					resp.MCPHealth = append(resp.MCPHealth, row)
 				}
 			}
+		}
+
+		if cfg != nil && cfg.Incident.Mode != "" && cfg.Incident.Mode != config.IncidentModeOff {
+			resp.Incident = buildIncidentStats(db, cfg, now)
 		}
 
 		w.Header().Set("Content-Type", "application/json")

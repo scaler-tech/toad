@@ -5,7 +5,7 @@ package investigation
 
 // Evidence is a single piece of corroboration for a Findings verdict.
 type Evidence struct {
-	Kind string `json:"kind"` // "file" | "commit" | "sentry" | "thread"
+	Kind string `json:"kind"` // "file" | "commit" | "sentry" | "thread" | "log" | "metric" | "query" | "analytics"
 	Ref  string `json:"ref"`  // "billing/export/aggregate.py:118", "a41c9f2", "BILLING-2291"
 	Note string `json:"note"`
 }
@@ -23,6 +23,7 @@ type Findings struct {
 	Scope              []string   `json:"scope"`
 	NonGoals           []string   `json:"non_goals"`
 	AcceptanceCriteria []string   `json:"acceptance_criteria"`
+	Blockers           []string   `json:"blockers"` // model-reported: what is unknown, and what the owner must check or decide
 	Confidence         float64    `json:"confidence"`
 	Repo               string     `json:"repo"`
 	SentryIssueIDs     []string   `json:"sentry_issue_ids"`
@@ -89,6 +90,10 @@ type Findings struct {
 	// picked to own the ticket and why.
 	OwnerNote string `json:"-"`
 
+	// Delegation is set by the incident flow (never by the model): whether
+	// the ticket goes to the delegate agent, and the reasons when it does not.
+	Delegation *DelegationNote `json:"-"`
+
 	// PreviousIssueURL is set by ticket.Engine when an indexed ticket for the
 	// same external key is already done and the problem recurred (never by
 	// the model, hence json:"-"); the body then says "Regression of <url>."
@@ -99,4 +104,16 @@ type Findings struct {
 	// by cmd's runInvestigation, never by the model, hence json:"-"). The
 	// ticket body notes them so readers know what the analysis could not see.
 	UnavailableSources []string `json:"-"`
+
+	// Trace is set by Runner.Run from the recorded tool calls (never by the
+	// model: ParseFindings clears it). It persists with the findings so a
+	// later CTA click can show what the investigation did.
+	Trace *Trace `json:"trace,omitempty"`
+}
+
+// DelegationNote records the delegate-agent decision for an incident ticket.
+type DelegationNote struct {
+	Delegated bool
+	Agent     string
+	Reasons   []string // why not, when Delegated is false
 }

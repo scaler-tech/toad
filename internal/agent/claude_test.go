@@ -611,3 +611,78 @@ func assertNotContains(t *testing.T, args []string, flag string) {
 		}
 	}
 }
+
+func TestBuildArgs_TraceToolsUsesStreamJSON(t *testing.T) {
+	args := buildArgs(RunOpts{Prompt: "p", TraceTools: true})
+	joined := " " + strings.Join(args, " ") + " "
+	if !strings.Contains(joined, " --output-format stream-json ") {
+		t.Errorf("missing stream-json output format: %v", args)
+	}
+	if !strings.Contains(joined, " --verbose ") {
+		t.Errorf("missing --verbose: %v", args)
+	}
+	if strings.Contains(joined, " --output-format json ") {
+		t.Errorf("json output format must not be present: %v", args)
+	}
+	plain := " " + strings.Join(buildArgs(RunOpts{Prompt: "p"}), " ") + " "
+	if !strings.Contains(plain, " --output-format json ") || strings.Contains(plain, "--verbose") {
+		t.Errorf("non-trace args changed: %v", plain)
+	}
+}
+
+const streamFixture = `{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__sentry__get_issue_details","input":{"issueId":"X-1"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a.go"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2"}]}}
+not json warning line
+{"type":"result","subtype":"success","is_error":false,"result":"{\"feasible\":true}","session_id":"s","total_cost_usd":0.5}
+`
+
+func TestParseStream_CollectsToolCallsAndResult(t *testing.T) {
+	r, err := parseStream([]byte(streamFixture))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if r.Result != `{"feasible":true}` || r.SessionID != "s" || r.CostUSD != 0.5 {
+		t.Errorf("result fields wrong: %+v", r)
+	}
+	if len(r.ToolCalls) != 2 {
+		t.Fatalf("tool calls = %d, want 2", len(r.ToolCalls))
+	}
+	if r.ToolCalls[0].Name != "mcp__sentry__get_issue_details" || !r.ToolCalls[0].IsError {
+		t.Errorf("call 0 = %+v", r.ToolCalls[0])
+	}
+	if string(r.ToolCalls[0].Input) != `{"issueId":"X-1"}` {
+		t.Errorf("call 0 input = %s", r.ToolCalls[0].Input)
+	}
+	if r.ToolCalls[1].Name != "Read" || r.ToolCalls[1].IsError {
+		t.Errorf("call 1 = %+v", r.ToolCalls[1])
+	}
+}
+
+func TestParseStream_NoResultEventIsError(t *testing.T) {
+	out := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}` + "\n"
+	if _, err := parseStream([]byte(out)); err == nil {
+		t.Fatal("expected error when no result event")
+	}
+	if _, err := parseStream(nil); err == nil {
+		t.Fatal("expected error on empty output")
+	}
+}
+
+func TestParseStream_ErrorResultIsEnvelopeError(t *testing.T) {
+	out := `{"type":"result","is_error":true,"result":"rate limit text"}` + "\n"
+	_, err := parseStream([]byte(out))
+	var envErr *envelopeResultError
+	if !errors.As(err, &envErr) {
+		t.Fatalf("err = %v, want *envelopeResultError", err)
+	}
+}
+
+func TestParseStream_NoToolCallsYieldsNone(t *testing.T) {
+	r, err := parseStream([]byte(`{"type":"result","is_error":false,"result":"hi"}` + "\n"))
+	if err != nil || r.Result != "hi" || r.ToolCalls != nil {
+		t.Fatalf("r=%+v err=%v", r, err)
+	}
+}
