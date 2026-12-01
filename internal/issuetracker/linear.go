@@ -1036,7 +1036,7 @@ func (lt *LinearTracker) PostComment(ctx context.Context, ref *IssueRef, body st
 // Empty fields are omitted from the mutation input so Linear leaves them
 // unchanged. If ref.InternalID is set, the status lookup is skipped.
 func (lt *LinearTracker) UpdateIssue(ctx context.Context, ref *IssueRef, opts UpdateIssueOpts) error {
-	if opts.Title == "" && opts.Description == "" {
+	if opts.Title == "" && opts.Description == "" && opts.Delegate == "" {
 		return nil
 	}
 	if !lt.hasCredentials() {
@@ -1061,6 +1061,19 @@ func (lt *LinearTracker) UpdateIssue(ctx context.Context, ref *IssueRef, opts Up
 	}
 	if opts.Description != "" {
 		input["description"] = opts.Description
+	}
+	if opts.Delegate != "" {
+		// resolveAssignees routes an agent user to the delegate slot; a
+		// human or unknown name leaves delegateID empty.
+		_, _, delegateID, _, _ := lt.resolveAssignees(ctx, []string{opts.Delegate})
+		if delegateID != "" {
+			input["delegateId"] = delegateID
+		} else {
+			slog.Warn("linear update: delegate is not an agent user, skipping", "name", opts.Delegate)
+		}
+	}
+	if len(input) == 0 {
+		return nil
 	}
 
 	query := `mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {

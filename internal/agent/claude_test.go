@@ -686,3 +686,35 @@ func TestParseStream_NoToolCallsYieldsNone(t *testing.T) {
 		t.Fatalf("r=%+v err=%v", r, err)
 	}
 }
+
+// TestRun_ExitErrorCarriesStdoutError pins that a failed run with an empty
+// stderr reports the is_error result text from stdout (the CLI puts API
+// errors there), so the log says why instead of only "exit status 1".
+func TestRun_ExitErrorCarriesStdoutError(t *testing.T) {
+	_, fake := newFakeExecCommand(t, []fakeScript{
+		{stdout: `{"type":"system","subtype":"init"}
+{"type":"result","is_error":true,"result":"API Error: 400 Claude Code 2.1.220 does not support this model"}`, exitCode: 1},
+	})
+	origExecCommand := execCommand
+	execCommand = fake
+	defer func() { execCommand = origExecCommand }()
+
+	_, err := (&ClaudeProvider{}).Run(context.Background(), RunOpts{Prompt: "x", TraceTools: true})
+	if err == nil || !strings.Contains(err.Error(), "does not support this model") {
+		t.Fatalf("err = %v, want the stdout error text", err)
+	}
+}
+
+func TestStdoutErrorDetail(t *testing.T) {
+	cases := map[string]string{
+		`{"result":"agent text","is_error":false}`: "",
+		"not json":                          "",
+		`{"result":"boom","is_error":true}`: "boom",
+		"{\"result\":\"first\",\"is_error\":true}\n{\"result\":\"last\",\"is_error\":true}\n": "last",
+	}
+	for in, want := range cases {
+		if got := stdoutErrorDetail([]byte(in)); got != want {
+			t.Errorf("stdoutErrorDetail(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

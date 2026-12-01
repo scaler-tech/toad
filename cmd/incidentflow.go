@@ -52,7 +52,11 @@ const (
 // incidentFallbackReplyPrefix heads the reply for a ticket filed without an
 // analysis (the investigation failed or timed out, or the queue wait ran
 // out). The detailed error goes to the log only, never to Slack.
-const incidentFallbackReplyPrefix = ":warning: I could not analyze this alert, so I filed it without an analysis."
+const incidentFallbackReplyPrefix = ":warning: I could not analyze this alert, so I filed it without an analysis. Mention me in this thread to try again."
+
+// incidentFallbackBlockerPrefix starts the one blocker of a fallback ticket.
+// It also identifies fallback findings saved before Findings.Fallback.
+const incidentFallbackBlockerPrefix = "toad could not analyze this alert: "
 
 // incidentQueueMax is how long a rate-limited alert waits for a slot before
 // it is filed without an analysis.
@@ -442,7 +446,8 @@ func fallbackFindings(msg *islack.IncomingMessage, cause string) *investigation.
 		Title:    "Alert: " + title,
 		Problem:  msg.Text,
 		Feasible: false,
-		Blockers: []string{"toad could not analyze this alert: " + cause + ". Check the alert and the logs manually."},
+		Blockers: []string{incidentFallbackBlockerPrefix + cause + ". Check the alert and the logs manually."},
+		Fallback: true,
 	}
 }
 
@@ -557,25 +562,7 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 
 	var findings *investigation.Findings
 	if fallbackCause == "" {
-		timeout := time.Duration(deps.incident.TimeoutMin) * time.Minute
-		if timeout <= 0 {
-			timeout = deps.investigateTimeout
-		}
-		req := investigation.Request{
-			Text:          msg.Text,
-			ThreadContext: msg.ThreadContext,
-			Category:      categoryBug,
-			Summary:       summary,
-			ChannelName:   channelName,
-			SentryRefs:    msg.SentryRefs,
-			TicketContext: buildTicketContextBlock(issueDetails),
-			Repo:          repo,
-			Timeout:       timeout,
-			Model:         deps.incident.Model,
-			Incident:      true,
-		}
-		req.DataSources, req.Unavailable = deps.sources()
-
+		req := incidentRequest(deps, msg.Text, msg.ThreadContext, channelName, msg.SentryRefs, issueDetails, repo)
 		var err error
 		findings, err = runInvestigation(ctx, deps.investRunner, deps.incidentSem, req)
 		if ctx.Err() != nil {
@@ -674,6 +661,30 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 	return &incidentOutcome{ReplyText: reply}
 }
 
+// incidentRequest builds the incident investigation request for an alert.
+func incidentRequest(deps flowDeps, text string, threadContext []string, channelName string, sentryRefs []string,
+	issueDetails []issuetracker.IssueDetails, repo *config.RepoConfig) investigation.Request {
+	timeout := time.Duration(deps.incident.TimeoutMin) * time.Minute
+	if timeout <= 0 {
+		timeout = deps.investigateTimeout
+	}
+	req := investigation.Request{
+		Text:          text,
+		ThreadContext: threadContext,
+		Category:      categoryBug,
+		Summary:       firstLine(text),
+		ChannelName:   channelName,
+		SentryRefs:    sentryRefs,
+		TicketContext: buildTicketContextBlock(issueDetails),
+		Repo:          repo,
+		Timeout:       timeout,
+		Model:         deps.incident.Model,
+		Incident:      true,
+	}
+	req.DataSources, req.Unavailable = deps.sources()
+	return req
+}
+
 // countIncidentFiled records the per-ticket incident counters for a newly
 // filed ticket. A fallback run has no Trace, so it counts no source or
 // no-tools metrics; fallback adds the fallback counter.
@@ -704,6 +715,12 @@ func countIncidentFiled(db *state.DB, f *investigation.Findings, fallback bool) 
 // result. A re-observation (a ticket for this key appeared meanwhile) reads
 // as "already tracked", never "Filed".
 func composeIncidentFiledReply(f investigation.Findings, res *ticket.FileResult, d owner.Decision) string {
+	return composeIncidentReply(":rotating_light: Filed", f, res, d)
+}
+
+// composeIncidentReply renders an incident ticket reply; header starts the
+// first line, before the ticket URL.
+func composeIncidentReply(header string, f investigation.Findings, res *ticket.FileResult, d owner.Decision) string {
 	var ref *issuetracker.IssueRef
 	if res != nil {
 		ref = res.Ref
@@ -738,7 +755,7 @@ func composeIncidentFiledReply(f investigation.Findings, res *ticket.FileResult,
 	if f.Trace != nil {
 		extra.WriteString("\n*How I investigated:* " + f.Trace.Summary())
 	}
-	return fmt.Sprintf(":rotating_light: Filed %s — *%s*", url, title) + assigneeReplySuffix(ref) + ownerLine +
+	return fmt.Sprintf("%s %s — *%s*", header, url, title) + assigneeReplySuffix(ref) + ownerLine +
 		extra.String() + "\n\n" + f.Reasoning
 }
 

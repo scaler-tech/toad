@@ -76,6 +76,14 @@ func handleMessage(
 		return
 	}
 
+	// INCIDENT RE-ANALYSIS: a mention in the thread of a live incident alert
+	// that was filed without an analysis analyzes the alert again and
+	// updates that ticket. Any other mention keeps the routing below.
+	if ch, prev, entry, ok := incidentReanalysisTarget(msg, channelName, deps); ok {
+		handleIncidentReanalysis(ctx, msg, ch, prev, entry, slackClient, deps, channelName)
+		return
+	}
+
 	// EXPLICIT TRIGGER: @toad mention or keyword trigger
 	if msg.IsMention || msg.IsTriggered {
 		slog.Debug("handler: triggered path", "mention", msg.IsMention, "triggered", msg.IsTriggered, "channel", channelName)

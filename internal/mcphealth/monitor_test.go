@@ -233,3 +233,41 @@ func TestMonitor_RetriesFailedServerSoon(t *testing.T) {
 		t.Errorf("Healthy() = %v, want bad=false good=true", h)
 	}
 }
+
+// TestMonitor_ExtraCheck pins that an AddCheck check is run each round,
+// stored next to the servers, and alerted with its own label after the same
+// two-failure hysteresis.
+func TestMonitor_ExtraCheck(t *testing.T) {
+	seq := []bool{false, false, true}
+	round := 0
+	store := &memStore{}
+	var alerts []string
+	m := NewMonitor(nil, nil, store, time.Hour, func(text string) { alerts = append(alerts, text) })
+	m.AddCheck("model:claude-fable-5-2", "Claude model claude-fable-5-2", func(ctx context.Context) (bool, string) {
+		if seq[round] {
+			return true, ""
+		}
+		return false, "needs a newer CLI"
+	})
+	for round = 0; round < len(seq); round++ {
+		m.runOnce(context.Background())
+	}
+	want := []string{
+		":red_circle: Claude model claude-fable-5-2 is unhealthy: needs a newer CLI",
+		":large_green_circle: Claude model claude-fable-5-2 recovered",
+	}
+	if len(alerts) != 2 || alerts[0] != want[0] || alerts[1] != want[1] {
+		t.Fatalf("alerts = %q, want %q", alerts, want)
+	}
+	writes := store.get(SettingKey)
+	var results []Result
+	if err := json.Unmarshal([]byte(writes[len(writes)-1]), &results); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Name != "model:claude-fable-5-2" || !results[0].OK {
+		t.Errorf("stored = %+v", results)
+	}
+	if got := m.pendingRetry(); len(got) != 0 {
+		t.Errorf("pendingRetry = %v, want none after recovery", got)
+	}
+}

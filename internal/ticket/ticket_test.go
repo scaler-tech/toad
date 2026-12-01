@@ -67,6 +67,19 @@ type fakeTracker struct {
 	status      *issuetracker.IssueStatus
 	statusErr   error
 	statusCalls int
+
+	updateCalls []issuetracker.UpdateIssueOpts
+	updateRefs  []*issuetracker.IssueRef
+	updateErr   error
+}
+
+func (t *fakeTracker) UpdateIssue(_ context.Context, ref *issuetracker.IssueRef, opts issuetracker.UpdateIssueOpts) error {
+	if t.updateErr != nil {
+		return t.updateErr
+	}
+	t.updateCalls = append(t.updateCalls, opts)
+	t.updateRefs = append(t.updateRefs, ref)
+	return nil
 }
 
 func (t *fakeTracker) ShouldCreateIssues() bool {
@@ -1166,5 +1179,44 @@ func TestReobserve_CommentThrottledWithinHour(t *testing.T) {
 				t.Errorf("LastSeenAt = %v, want bumped to %v", entry.LastSeenAt, base)
 			}
 		})
+	}
+}
+
+func TestRewrite_UpdatesTicketAndIndex(t *testing.T) {
+	tracker := &fakeTracker{}
+	store := newFakeStore()
+	e := New(tracker, store, config.TicketConfig{}, fixedPermalink("https://slack.example.com/p1"))
+	seeded := seedIndex(t, store, "TOAD-3")
+
+	f := investigation.Findings{SentryIssueIDs: []string{"42"}, Title: "Null deref in X", Problem: "p", Reasoning: "r"}
+	res, err := e.Rewrite(context.Background(), seeded, f, "C1", "1.0", "invest-2", "Biome")
+	if err != nil {
+		t.Fatalf("Rewrite() error = %v", err)
+	}
+	if res.AlreadyExisted || res.Ref.ID != "TOAD-3" || res.Ref.Title != "Null deref in X" {
+		t.Errorf("result = %+v", res)
+	}
+	if len(tracker.updateCalls) != 1 {
+		t.Fatalf("update calls = %d, want 1", len(tracker.updateCalls))
+	}
+	u := tracker.updateCalls[0]
+	if u.Title != "Null deref in X" || u.Delegate != "Biome" || !strings.Contains(u.Description, "https://slack.example.com/p1") {
+		t.Errorf("update = %+v", u)
+	}
+	if len(tracker.createCalls) != 0 || len(tracker.commentCalls) != 0 {
+		t.Error("Rewrite must not create or comment")
+	}
+	entry, _ := store.GetTicketIndex("sentry:42")
+	if entry.InvestigationID != "invest-2" || entry.IssueID != "TOAD-3" {
+		t.Errorf("index = %+v", entry)
+	}
+}
+
+func TestRewrite_MissingRowIsNotOpen(t *testing.T) {
+	e := New(&fakeTracker{}, newFakeStore(), config.TicketConfig{}, nil)
+	_, err := e.Rewrite(context.Background(), &state.TicketIndexEntry{ExternalKey: "sentry:1"},
+		investigation.Findings{}, "C1", "1.0", "i", "")
+	if !errors.Is(err, ErrNotOpen) {
+		t.Errorf("err = %v, want ErrNotOpen", err)
 	}
 }

@@ -295,6 +295,58 @@ func (e *Engine) Reobserve(ctx context.Context, entry *state.TicketIndexEntry, f
 	return result, err
 }
 
+// Rewrite replaces the title and body of an indexed ticket with new
+// findings, sets delegate (an agent name, "" for none) as its delegate, and
+// points the index row at investigationID. It is the incident re-analysis
+// path for a ticket filed without an analysis: the ticket keeps its key,
+// owner and history. Takes the per-key lock and re-reads the row; a missing
+// row returns ErrNotOpen.
+func (e *Engine) Rewrite(ctx context.Context, entry *state.TicketIndexEntry, f investigation.Findings,
+	channel, threadTS, investigationID, delegate string) (*FileResult, error) {
+	if entry == nil {
+		return nil, errors.New("rewrite: nil ticket index entry")
+	}
+	key := entry.ExternalKey
+	unlock := e.lockKey(key)
+	defer unlock()
+
+	current, err := e.store.GetTicketIndex(key)
+	if err != nil {
+		return nil, fmt.Errorf("looking up ticket index for %s: %w", key, err)
+	}
+	if current == nil {
+		return nil, ErrNotOpen
+	}
+
+	title := f.Title
+	if strings.TrimSpace(title) == "" {
+		title = firstSentence(f.Problem)
+	}
+	ref := indexRef(current)
+	permalink := e.resolvePermalink(channel, threadTS)
+	if err := e.tracker.UpdateIssue(ctx, ref, issuetracker.UpdateIssueOpts{
+		Title:       title,
+		Description: ComposeBody(f, permalink, investigationID),
+		Delegate:    delegate,
+	}); err != nil {
+		return nil, fmt.Errorf("updating %s: %w", current.IssueID, err)
+	}
+	ref.Title = title
+
+	if err := e.store.UpsertTicketIndex(&state.TicketIndexEntry{
+		ExternalKey:     key,
+		IssueID:         current.IssueID,
+		IssueURL:        current.IssueURL,
+		Source:          current.Source,
+		InvestigationID: investigationID,
+		CreatedAt:       current.CreatedAt,
+		LastSeenAt:      e.now(),
+	}); err != nil {
+		return nil, fmt.Errorf("re-indexing %s: %w", current.IssueID, err)
+	}
+	return &FileResult{Ref: ref}, nil
+}
+
 // issueStatus fetches the live tracker status of an indexed ticket. A nil
 // status with a nil error means the tracker had nothing to report (e.g. no
 // credentials, or the issue was not found).

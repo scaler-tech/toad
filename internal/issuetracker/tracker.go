@@ -227,6 +227,10 @@ type CreateIssueOpts struct {
 type UpdateIssueOpts struct {
 	Title       string
 	Description string
+	// Delegate optionally names an agent user (e.g. "Biome") to set as the
+	// issue's delegate. A name that does not resolve to an agent is skipped
+	// with a warning; the rest of the update still applies.
+	Delegate string
 }
 
 // NoopTracker is a no-op implementation that returns nil for everything.

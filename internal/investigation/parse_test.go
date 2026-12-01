@@ -413,3 +413,13 @@ func TestParseFindings_IgnoresModelTrace(t *testing.T) {
 		t.Errorf("model-supplied trace must be cleared, got %+v", f.Trace)
 	}
 }
+
+func TestParseFindings_IgnoresModelFallback(t *testing.T) {
+	f, err := ParseFindings(`{"feasible": true, "fallback": true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Fallback {
+		t.Error("model-supplied fallback must be cleared")
+	}
+}

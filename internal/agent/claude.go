@@ -148,7 +148,13 @@ func (c *ClaudeProvider) runOnce(ctx context.Context, opts RunOpts, extraEnv []s
 		if callCtx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("claude timed out after %s", opts.Timeout)
 		}
-		return nil, fmt.Errorf("claude failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			// The CLI reports API errors (e.g. "model requires a newer CLI")
+			// in its stdout result, not on stderr.
+			detail = stdoutErrorDetail(stdout.Bytes())
+		}
+		return nil, fmt.Errorf("claude failed: %w: %s", err, detail)
 	}
 
 	output := stdout.Bytes()
@@ -263,6 +269,33 @@ func parseEnvelope(output []byte) (*RunResult, error) {
 		SessionID: env.SessionID,
 		CostUSD:   env.CostUSD,
 	}, nil
+}
+
+// stdoutErrorDetailMax caps the stdout error text carried into an error.
+const stdoutErrorDetailMax = 500
+
+// stdoutErrorDetail returns the error text of the last is_error result in a
+// failed run's stdout (a json envelope or stream-json lines), or "" when
+// there is none. Only is_error results count, so the agent's own free-form
+// output never ends up in a process error.
+func stdoutErrorDetail(output []byte) string {
+	lines := bytes.Split(output, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var env claudeEnvelope
+		if json.Unmarshal(line, &env) != nil || !env.IsError {
+			continue
+		}
+		detail := strings.TrimSpace(env.Result)
+		if r := []rune(detail); len(r) > stdoutErrorDetailMax {
+			detail = string(r[:stdoutErrorDetailMax])
+		}
+		return detail
+	}
+	return ""
 }
 
 // streamEvent is one line of `claude --output-format stream-json --verbose`.

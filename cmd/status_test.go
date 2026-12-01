@@ -633,6 +633,7 @@ func TestAPIData_IncidentStats(t *testing.T) {
 	inc("incident_delegated", 2, 0)
 	inc("incident_not_delegated", 3, 24*time.Hour)
 	inc("incident_fallback", 1, 0)
+	inc("incident_reanalyzed", 1, 0)
 	inc("incident_no_tools", 1, 0)
 	inc("incident_source:sentry", 4, 0)
 
@@ -650,7 +651,7 @@ func TestAPIData_IncidentStats(t *testing.T) {
 	if got == nil {
 		t.Fatalf("incident block missing: %s", rec.Body.String())
 	}
-	if got.Days != 7 || got.Filed != 5 || got.Delegated != 2 || got.NotDelegated != 3 || got.Fallback != 1 || got.NoTools != 1 {
+	if got.Days != 7 || got.Filed != 5 || got.Delegated != 2 || got.NotDelegated != 3 || got.Fallback != 1 || got.Reanalyzed != 1 || got.NoTools != 1 {
 		t.Errorf("stats = %+v", got)
 	}
 	if got.Sources["sentry"] != 4 {

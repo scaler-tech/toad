@@ -38,6 +38,11 @@ type Store interface{ SetSetting(key, value string) error }
 
 type probeFunc func(ctx context.Context, name string, s agent.RenderedServer, allowed []string, timeout time.Duration) Result
 
+// CheckFunc is a non-MCP health check run each round next to the servers
+// (e.g. "can the CLI run the incident model"). It returns ok=false with a
+// short detail on failure. It gets the probe timeout as its deadline.
+type CheckFunc func(ctx context.Context) (ok bool, detail string)
+
 // Monitor probes every configured MCP server on an interval, stores the
 // results under SettingKey, and alerts once per health transition.
 //
@@ -57,6 +62,10 @@ type Monitor struct {
 	timeout    time.Duration
 	alert      func(text string)
 	probe      probeFunc // injectable for tests
+	// checks are extra named health checks (AddCheck), stored and alerted
+	// like servers; labels is their alert label.
+	checks map[string]CheckFunc
+	labels map[string]string
 
 	mu    sync.RWMutex
 	last  map[string]Result
@@ -81,6 +90,27 @@ func NewMonitor(servers map[string]agent.RenderedServer, allowed map[string][]st
 		last:       map[string]Result{},
 		fails:      map[string]int{},
 	}
+}
+
+// AddCheck registers an extra health check under name (shown on the
+// dashboard next to the MCP servers); label names it in alerts, e.g.
+// "Claude model claude-fable-5-2". Same hysteresis and alerts as a server.
+// Call before Run.
+func (m *Monitor) AddCheck(name, label string, fn CheckFunc) {
+	if m.checks == nil {
+		m.checks = map[string]CheckFunc{}
+		m.labels = map[string]string{}
+	}
+	m.checks[name] = fn
+	m.labels[name] = label
+}
+
+// alertLabel is how alerts name a server or check.
+func (m *Monitor) alertLabel(name string) string {
+	if l, ok := m.labels[name]; ok {
+		return l
+	}
+	return "MCP server " + name
 }
 
 // SetInvalid registers servers that could not be rendered (server -> unset
@@ -142,7 +172,9 @@ func (m *Monitor) pendingRetry() []string {
 	var out []string
 	for name, n := range m.fails {
 		if n > 0 && n < failThreshold {
-			if _, ok := m.servers[name]; ok {
+			_, isServer := m.servers[name]
+			_, isCheck := m.checks[name]
+			if isServer || isCheck {
 				out = append(out, name)
 			}
 		}
@@ -154,8 +186,11 @@ func (m *Monitor) pendingRetry() []string {
 // runOnce performs one full probe round: every renderable server plus the
 // invalid ones.
 func (m *Monitor) runOnce(ctx context.Context) {
-	names := make([]string, 0, len(m.servers))
+	names := make([]string, 0, len(m.servers)+len(m.checks))
 	for name := range m.servers {
+		names = append(names, name)
+	}
+	for name := range m.checks {
 		names = append(names, name)
 	}
 	m.probeRound(ctx, names, true)
@@ -170,10 +205,16 @@ func (m *Monitor) probeRound(ctx context.Context, names []string, includeInvalid
 	var wg sync.WaitGroup
 	for _, name := range names {
 		s := m.servers[name]
+		check := m.checks[name]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r := m.probe(ctx, name, s, m.allowed[name], m.timeout)
+			var r Result
+			if check != nil {
+				r = m.runCheck(ctx, check)
+			} else {
+				r = m.probe(ctx, name, s, m.allowed[name], m.timeout)
+			}
 			r.Name = name
 			mu.Lock()
 			results = append(results, r)
@@ -220,9 +261,9 @@ func (m *Monitor) probeRound(ctx context.Context, names []string, includeInvalid
 		wasOK := !seen || prev.OK // unknown prior state counts as healthy
 		switch {
 		case wasOK && !reported.OK:
-			alerts = append(alerts, fmt.Sprintf(":red_circle: MCP server %s is unhealthy: %s", r.Name, r.Detail))
+			alerts = append(alerts, fmt.Sprintf(":red_circle: %s is unhealthy: %s", m.alertLabel(r.Name), r.Detail))
 		case !wasOK && reported.OK:
-			alerts = append(alerts, fmt.Sprintf(":large_green_circle: MCP server %s recovered", r.Name))
+			alerts = append(alerts, fmt.Sprintf(":large_green_circle: %s recovered", m.alertLabel(r.Name)))
 		}
 		m.last[r.Name] = reported
 	}
@@ -245,4 +286,12 @@ func (m *Monitor) probeRound(ctx context.Context, names []string, includeInvalid
 			m.alert(a)
 		}
 	}
+}
+
+// runCheck runs one extra check bounded by the probe timeout.
+func (m *Monitor) runCheck(ctx context.Context, fn CheckFunc) Result {
+	cctx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	ok, detail := fn(cctx)
+	return Result{OK: ok, Detail: detail, CheckedAt: time.Now()}
 }

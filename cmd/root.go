@@ -272,7 +272,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// agent.mcp_alert_channel once per health transition. Started with the
 	// other background work below.
 	var mcpMonitor *mcphealth.Monitor
-	if len(cfg.Agent.MCPServers) > 0 {
+	incidentOn := cfg.Incident.Mode != "" && cfg.Incident.Mode != config.IncidentModeOff
+	if len(cfg.Agent.MCPServers) > 0 || incidentOn {
 		allowedByServer := make(map[string][]string, len(cfg.Agent.MCPServers))
 		for name, s := range cfg.Agent.MCPServers {
 			allowedByServer[name] = s.AllowedTools
@@ -287,6 +288,13 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		}
 		mcpMonitor = mcphealth.NewMonitor(mcpRendered, allowedByServer, stateDB, mcphealth.DefaultInterval, alert)
 		mcpMonitor.SetInvalid(mcpInvalid)
+		if incidentOn && cfg.Incident.Model != "" {
+			// The incident model can need a newer CLI than the other
+			// models: check it can run, so a stale CLI turns the dashboard
+			// red before an alert falls back to a ticket without analysis.
+			model := cfg.Incident.Model
+			mcpMonitor.AddCheck("model:"+model, "Claude model "+model, modelCheck(agentProvider, model))
+		}
 	}
 
 	for name, vars := range mcpInvalid {

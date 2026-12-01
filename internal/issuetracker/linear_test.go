@@ -1627,6 +1627,13 @@ func assigneeAwareServer(t *testing.T, users []fakeUser, rejectAppField bool, ca
 			json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{"users": map[string]any{"nodes": nodes}},
 			})
+		case strings.Contains(payload.Query, "issueUpdate"):
+			if capturedVars != nil {
+				*capturedVars = payload.Variables
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"issueUpdate": map[string]any{"success": true}},
+			})
 		default: // issueCreate
 			if capturedVars != nil {
 				*capturedVars = payload.Variables
@@ -2186,5 +2193,37 @@ func TestLinear_SearchIssues(t *testing.T) {
 	}
 	if got[1].AssigneeEmail != "" {
 		t.Errorf("expected empty assignee, got %q", got[1].AssigneeEmail)
+	}
+}
+
+func TestUpdateIssue_SetsAgentDelegate(t *testing.T) {
+	var vars map[string]any
+	srv := assigneeAwareServer(t, []fakeUser{biomeAgentUser}, false, &vars)
+	defer srv.Close()
+	lt := projectTestTracker(srv)
+	ref := &IssueRef{Provider: "linear", ID: "PLF-9", InternalID: "uuid-1"}
+	if err := lt.UpdateIssue(context.Background(), ref, UpdateIssueOpts{Description: "d", Delegate: "biome"}); err != nil {
+		t.Fatalf("UpdateIssue: %v", err)
+	}
+	input := vars["input"].(map[string]any)
+	if input["delegateId"] != "u-biome" || input["description"] != "d" {
+		t.Errorf("input = %v, want delegateId u-biome and the description", input)
+	}
+}
+
+func TestUpdateIssue_HumanDelegateSkipped(t *testing.T) {
+	var vars map[string]any
+	srv := assigneeAwareServer(t, []fakeUser{
+		{ID: "u-alice", Name: "alice", DisplayName: "Alice", Email: "alice@example.com"},
+	}, false, &vars)
+	defer srv.Close()
+	lt := projectTestTracker(srv)
+	ref := &IssueRef{Provider: "linear", ID: "PLF-9", InternalID: "uuid-1"}
+	if err := lt.UpdateIssue(context.Background(), ref, UpdateIssueOpts{Title: "t", Delegate: "alice@example.com"}); err != nil {
+		t.Fatalf("UpdateIssue: %v", err)
+	}
+	input := vars["input"].(map[string]any)
+	if _, has := input["delegateId"]; has {
+		t.Errorf("a human must never be set as delegate, input = %v", input)
 	}
 }

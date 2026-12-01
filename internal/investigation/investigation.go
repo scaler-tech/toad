@@ -109,6 +109,12 @@ type Findings struct {
 	// model: ParseFindings clears it). It persists with the findings so a
 	// later CTA click can show what the investigation did.
 	Trace *Trace `json:"trace,omitempty"`
+
+	// Fallback is set by the incident flow (never by the model:
+	// ParseFindings clears it) when toad filed the alert without an
+	// analysis. It persists, so a later mention in the alert's thread can
+	// find the ticket and analyze it again.
+	Fallback bool `json:"fallback,omitempty"`
 }
 
 // DelegationNote records the delegate-agent decision for an incident ticket.

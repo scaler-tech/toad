@@ -878,7 +878,7 @@
     $("#sys-mcp-health").innerHTML = mh.length
       ? mh.map(h=>{
           const st = h.ok
-            ? `<span class="state ok">✓ healthy · ${num(h.tool_count)} tools</span>`
+            ? `<span class="state ok">✓ healthy${(h.tools&&h.tools.length)?` · ${num(h.tool_count)} tools`:""}</span>`
             : `<span class="state bad">✕ unhealthy</span>`;
           const checked = h.checked_at ? `<span class="subnote">checked ${relTimeAgo(h.checked_at, sysNow)}</span>` : "";
           return `<div class="kv"><span class="mono">${esc(h.name)}</span>${st}</div>
@@ -899,6 +899,7 @@
          <div class="kv"><span>Delegated to Biome</span><b>${num(inc.delegated)}${pct}</b></div>
          <div class="kv"><span>Not delegated</span><b>${num(inc.not_delegated)}</b></div>
          <div class="kv"><span>Fallback (no analysis)</span><b>${num(inc.fallback)}</b></div>
+         <div class="kv"><span>Fallback analyzed again</span><b>${num(inc.reanalyzed)}</b></div>
          <div class="kv"><span>Investigations without tools</span><b>${num(inc.no_tools)}</b></div>
          <div class="kv"><span>Source usage</span><span class="val-mono" style="white-space:normal;overflow-wrap:anywhere;text-align:right">${src.length?src.map(([n,c])=>`${esc(n)} ${num(c)}`).join(" · "):"-"}</span></div>`;
     }
