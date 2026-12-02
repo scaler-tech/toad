@@ -217,6 +217,9 @@ type flowDeps struct {
 	}
 	// incidentLimit caps incident investigations per hour. nil = unlimited.
 	incidentLimit *rateLimiter
+	// sentryAssigner sets the Sentry issue's assignee to the owner of a
+	// newly filed incident ticket. nil = off (incident.sentry_assign).
+	sentryAssigner sentryAssigner
 	// incidentSem bounds concurrent incident investigations (capacity 1,
 	// built in root.go when the incident flow is on). It is separate from
 	// investigateSem so an incident never waits behind — or starves —

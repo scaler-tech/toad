@@ -344,6 +344,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		// starving triggered/digest investigations.
 		deps.incidentSem = make(chan struct{}, 1)
 		deps.incidentMemory = newIncidentMemory(time.Now)
+		deps.sentryAssigner = newSentryAssigner(cfg.Incident.SentryAssign)
 	}
 
 	// 9. Initialize MCP server if enabled (started after context is created below)

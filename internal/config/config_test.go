@@ -1014,6 +1014,7 @@ func TestIncidentValidate_LimitsAndRoster(t *testing.T) {
 		{"negative timeout", func(c *Config) { c.Incident.TimeoutMin = -1 }, "incident.timeout_minutes"},
 		{"zero max_per_hour", func(c *Config) { c.Incident.MaxPerHour = 0 }, "incident.max_per_hour"},
 		{"negative max_per_hour", func(c *Config) { c.Incident.MaxPerHour = -3 }, "incident.max_per_hour"},
+		{"sentry_assign without org", func(c *Config) { c.Incident.SentryAssign.Enabled = true }, "incident.sentry_assign.org"},
 		{"roster empty email", func(c *Config) {
 			c.Incident.Owners.Roster = []RosterMember{{Email: "a@b.c"}, {Email: "  ", Git: []string{"bob"}}}
 		}, "incident.owners.roster[1]: email is required"},

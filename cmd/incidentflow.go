@@ -655,6 +655,13 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 		countIncidentFiled(deps.stateManager.DB(), findings, fallbackCause != "")
 	}
 	reply := composeIncidentFiledReply(*findings, res, decision)
+	if res != nil && !res.AlreadyExisted && len(sentryRefs) > 0 {
+		if line := assignSentryIssue(ctx, deps.sentryAssigner, sentryRefs[0], decision); line != "" {
+			// Under the owner line, not after the analysis.
+			ownerLine := "_owner via " + decision.Reason + "_"
+			reply = strings.Replace(reply, ownerLine, ownerLine+line, 1)
+		}
+	}
 	if fallbackCause != "" && (res == nil || !res.AlreadyExisted) {
 		reply = incidentFallbackReplyPrefix + "\n\n" + strings.TrimRight(reply, "\n")
 	}

@@ -169,6 +169,18 @@ type IncidentConfig struct {
 	MaxPerHour int                        `yaml:"max_per_hour"`
 	Owners     OwnersConfig               `yaml:"owners"`
 	Delegate   DelegateConfig             `yaml:"delegate"`
+	// SentryAssign sets the Sentry issue's assignee to the ticket owner.
+	SentryAssign SentryAssignConfig `yaml:"sentry_assign"`
+}
+
+// SentryAssignConfig controls assigning the Sentry issue of a newly filed
+// incident ticket to the ticket's human owner (matched by email among the
+// org's Sentry members). Best effort: a failure never blocks filing.
+type SentryAssignConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	URL      string `yaml:"url"`       // Sentry base URL, default "https://sentry.io" (e.g. "https://us.sentry.io")
+	Org      string `yaml:"org"`       // organization slug, required when enabled
+	TokenEnv string `yaml:"token_env"` // env var holding a token with event:write + member:read, default "SENTRY_ASSIGN_TOKEN"
 }
 
 // IncidentChannel maps an incident channel to a Linear team and optional project.
@@ -536,6 +548,9 @@ func validateIncident(inc IncidentConfig) error {
 	}
 	if inc.Mode == IncidentModeLive && len(inc.Owners.Roster) == 0 {
 		return fmt.Errorf("incident.owners.roster required in live mode")
+	}
+	if inc.SentryAssign.Enabled && strings.TrimSpace(inc.SentryAssign.Org) == "" {
+		return fmt.Errorf("incident.sentry_assign.org is required when sentry_assign is enabled")
 	}
 	return nil
 }

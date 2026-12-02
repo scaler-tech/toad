@@ -28,6 +28,7 @@ Fill in the owner column when each item is created.
 | EC2 instance profile `toad-instance-eu-west-1` (+ assumed `toad-cloudwatch-read-*` roles) | AWS (IMDS, on the instance) | Auto-rotated by AWS | `<owner>` |
 | Metabase API key (`METABASE_API_KEY`) | `/home/toad/.toad/secrets.env` | None (unless set in Metabase) | `<owner>` |
 | Sentry internal integration token (`SENTRY_ACCESS_TOKEN`) | `/home/toad/.toad/secrets.env` | None | `<owner>` |
+| Sentry assign token (`SENTRY_ASSIGN_TOKEN`, second internal integration) | `/home/toad/.toad/secrets.env` | None | `<owner>` |
 | PostHog personal API key (`POSTHOG_API_KEY`) | `/home/toad/.toad/secrets.env` | None unless set | `<owner>` |
 | `CLAUDE_CODE_OAUTH_TOKEN` (moved from toad.ini) | `/home/toad/.toad/secrets.env` | Per Anthropic account policy | `<owner>` |
 | Linear client secret (moved from toad.ini) | `/home/toad/.toad/secrets.env` | None | `<owner>` |
@@ -148,6 +149,27 @@ curl -s -H "Authorization: Bearer $SENTRY_ACCESS_TOKEN" https://sentry.io/api/0/
 Expect your organization in the JSON. (If your Sentry is region-hosted, use your regional base URL.)
 
 Rotation: internal integration tokens have no expiry. To rotate, create a new token on the integration, update `secrets.env`, do the full restart, then revoke the old token.
+
+### 5b. Sentry assignee (write, separate token)
+
+Purpose: `incident.sentry_assign` sets a Sentry issue's assignee to the owner of the incident ticket. It is toad's only
+Sentry write, so it uses its own token. The read-only MCP token stays unchanged.
+
+Steps:
+1. Sentry > Settings > Developer Settings > New Internal Integration. Name `toad-assign`.
+2. Permissions: Issue & Event `Read & Write`, Member `Read`. Nothing else.
+3. Save. Store the token with `ssh -t 10.0.6.219 '~/bin/toad-set-secret SENTRY_ASSIGN_TOKEN'`.
+4. Config (`incident:` in `/home/toad/.toad.yaml`):
+   ```yaml
+   sentry_assign:
+     enabled: true
+     url: https://us.sentry.io
+     org: scaler-lf
+   ```
+5. Do the full restart in section 7.
+
+Verify: the next filed incident reply shows "_Sentry issue assigned to <email>_" under the owner line. An owner who is not
+a Sentry member (matched by email) is skipped with an INFO log line `sentry assign: owner is not a Sentry member`.
 
 ## 6. PostHog
 
