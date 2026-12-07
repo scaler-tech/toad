@@ -395,7 +395,7 @@ func seedIncidentRepo(t *testing.T, deps flowDeps) {
 }
 
 func TestDelegateEligible(t *testing.T) {
-	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	repoPath := t.TempDir()
 	writeRepoFile(t, repoPath, "a.go")
 	good := func() investigation.Findings {
@@ -413,10 +413,21 @@ func TestDelegateEligible(t *testing.T) {
 	if delegateEligible(good(), off, repoPath) {
 		t.Error("disabled must not be eligible")
 	}
+	// The model's grade of itself never blocks delegation: with real
+	// findings (a solution and code that exists) Biome gets to try.
+	stillEligible := map[string]func(f *investigation.Findings){
+		"no sentry issue": func(f *investigation.Findings) { f.SentryIssueIDs = nil },
+		"infeasible":      func(f *investigation.Findings) { f.Feasible = false },
+		"low confidence":  func(f *investigation.Findings) { f.Confidence = 0.1 },
+	}
+	for name, mut := range stillEligible {
+		f := good()
+		mut(&f)
+		if !delegateEligible(f, cfg, repoPath) {
+			t.Errorf("%s: must still be eligible", name)
+		}
+	}
 	cases := map[string]func(f *investigation.Findings){
-		"uncorroborated": func(f *investigation.Findings) { f.SentryIssueIDs = nil },
-		"infeasible":     func(f *investigation.Findings) { f.Feasible = false },
-		"low confidence": func(f *investigation.Findings) { f.Confidence = 0.79 },
 		"no file evidence": func(f *investigation.Findings) {
 			f.Evidence = []investigation.Evidence{{Kind: "sentry", Ref: "BILLING-42"}}
 		},
@@ -436,7 +447,7 @@ func TestDelegateEligible(t *testing.T) {
 // missing file, a directory, a ../ escape, an absolute path outside, or a
 // symlink pointing outside the repo all fail the check.
 func TestDelegateEligible_FileEvidenceMustExistInRepo(t *testing.T) {
-	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	outside := t.TempDir()
 	writeRepoFile(t, outside, "secret.go")
 	repoPath := t.TempDir()
@@ -490,7 +501,7 @@ func TestDelegateEligible_FileEvidenceMustExistInRepo(t *testing.T) {
 func TestIncident_NoDelegateWhenEvidenceFileMissing(t *testing.T) {
 	mp := &agent.MockProvider{RunResult: &agent.RunResult{Result: incidentFindings}}
 	_, tracker, _, deps := setupIncidentTest(t, mp, "live", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	// No seedIncidentRepo: the cited checkout/*.go files do not exist.
 
 	runIncident(context.Background(), incidentMsg("124.1"), incidentCh, "incidents", deps, nil, nil)
@@ -505,7 +516,7 @@ func TestIncident_NoDelegateWhenEvidenceFileMissing(t *testing.T) {
 func TestIncident_DelegatesWhenEligible(t *testing.T) {
 	mp := &agent.MockProvider{RunResult: &agent.RunResult{Result: incidentFindings}}
 	_, tracker, _, deps := setupIncidentTest(t, mp, "live", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	seedIncidentRepo(t, deps)
 
 	out := runIncident(context.Background(), incidentMsg("120.1"), incidentCh, "incidents", deps, nil, nil)
@@ -523,7 +534,7 @@ func TestIncident_DelegatesWhenEligible(t *testing.T) {
 func TestIncident_NoDelegateWithoutSentry(t *testing.T) {
 	mp := &agent.MockProvider{RunResult: &agent.RunResult{Result: incidentFindings}}
 	_, tracker, _, deps := setupIncidentTest(t, mp, "live", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 
 	msg := incidentMsg("121.1")
 	msg.Text = "Downtime alert: checkout is unreachable"
@@ -540,7 +551,7 @@ func TestIncident_NoDelegateWithoutSentry(t *testing.T) {
 func TestIncident_DelegatesWithoutHumanOwner(t *testing.T) {
 	mp := &agent.MockProvider{RunResult: &agent.RunResult{Result: incidentFindings}}
 	_, tracker, picker, deps := setupIncidentTest(t, mp, "live", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	seedIncidentRepo(t, deps)
 	picker.dec = owner.Decision{Method: owner.MethodNone, Reason: "no active roster member"}
 
@@ -553,7 +564,7 @@ func TestIncident_DelegatesWithoutHumanOwner(t *testing.T) {
 func TestIncident_ShadowShowsWouldDelegate(t *testing.T) {
 	mp := &agent.MockProvider{RunResult: &agent.RunResult{Result: incidentFindings}}
 	_, tracker, _, deps := setupIncidentTest(t, mp, "shadow", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	seedIncidentRepo(t, deps)
 
 	out := runIncident(context.Background(), incidentMsg("123.1"), incidentCh, "incidents", deps, nil, nil)
@@ -770,7 +781,7 @@ func TestIncident_DoesNotUseInvestigateSem(t *testing.T) {
 }
 
 func TestDelegationDecision_AllReasons(t *testing.T) {
-	cfg := config.DelegateConfig{Enabled: false, Agent: "Biome", MinConfidence: 0.8}
+	cfg := config.DelegateConfig{Enabled: false, Agent: "Biome"}
 	f := investigation.Findings{Confidence: 0.5}
 	ok, reasons := delegationDecision(f, cfg, t.TempDir())
 	if ok {
@@ -778,9 +789,6 @@ func TestDelegationDecision_AllReasons(t *testing.T) {
 	}
 	want := []string{
 		"delegation is turned off",
-		"the alert has no Sentry issue to check the fix against",
-		"the analysis did not confirm a root cause",
-		"confidence 0.50 is below 0.80",
 		"there is no proposed solution",
 		"no cited code file exists in the repo",
 	}
@@ -790,7 +798,7 @@ func TestDelegationDecision_AllReasons(t *testing.T) {
 }
 
 func TestDelegationDecision_Eligible(t *testing.T) {
-	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	repoPath := t.TempDir()
 	writeRepoFile(t, repoPath, "a.go")
 	f := investigation.Findings{
@@ -805,7 +813,7 @@ func TestDelegationDecision_Eligible(t *testing.T) {
 }
 
 func TestDelegationDecision_ConfidenceAboveOneStillNeedsSolution(t *testing.T) {
-	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	cfg := config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	repoPath := t.TempDir()
 	writeRepoFile(t, repoPath, "a.go")
 	f := investigation.Findings{
@@ -901,7 +909,7 @@ func (n *noticeRecorder) list() []string {
 func TestRunIncident_InvestigationErrorStillFilesAssignedTicket(t *testing.T) {
 	mp := &agent.MockProvider{RunErr: errors.New("claude cli exited 1")}
 	db, tracker, _, deps := setupIncidentTest(t, mp, "live", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	roster := []config.RosterMember{{Email: "ana@example.com"}, {Email: "bo@example.com"}}
 	deps.ownerPicker = owner.NewPicker(config.OwnersConfig{Roster: roster}, nil, nil, nil, db, time.Now)
 
@@ -1207,7 +1215,7 @@ func TestRunIncident_FallbackCounterOnlyForNewLiveFiling(t *testing.T) {
 func TestRunIncident_FallbackHasSingleDelegationReason(t *testing.T) {
 	mp := &agent.MockProvider{RunErr: errors.New("claude cli exited 1")}
 	_, tracker, _, deps := setupIncidentTest(t, mp, "live", 12)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	runIncident(context.Background(), incidentMsg("149.1"), incidentCh, "incidents", deps, nil, nil)
 	if len(tracker.createCalls) != 1 {
 		t.Fatalf("creates = %d", len(tracker.createCalls))

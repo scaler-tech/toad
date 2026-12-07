@@ -262,6 +262,14 @@ func incidentRoute(msg *islack.IncomingMessage, channelName string, botAllowlist
 	return inc.IsIncidentChannel(channelName)
 }
 
+// isSentryActivityNotice reports whether msg is a bot post of a Sentry
+// activity notification (an issue assigned, resolved, ignored, ...). Sentry
+// links those with referrer=activity_notification; its alerts use
+// referrer=issue-slack.
+func isSentryActivityNotice(msg *islack.IncomingMessage) bool {
+	return msg.IsBot && strings.Contains(msg.Text, "referrer=activity_notification")
+}
+
 // lineSuffixRe matches a trailing ":<line>" or ":<start>-<end>" on a file ref.
 var lineSuffixRe = regexp.MustCompile(`:\d+(-\d+)?$`)
 
@@ -295,26 +303,17 @@ func delegateEligible(f investigation.Findings, cfg config.DelegateConfig, repoP
 }
 
 // delegationDecision decides whether an incident ticket may also be handed
-// to the delegate agent (Biome): delegation enabled, Sentry-corroborated
-// (call after enforceCorroboration), feasible, confident, with a concrete
-// proposed solution and at least one file-evidence ref that exists as a
-// regular file inside repoPath (the resolved repo). When it says no, it
-// returns every reason that applies. Every gate but that stat check is
-// model-reported, so Biome's own readiness gate and PR review stay the
-// real controls.
+// to the delegate agent (Biome). It looks only at what the investigation
+// actually produced — never at the model's own grade of itself (confidence,
+// feasible): delegation enabled, a concrete proposed solution, and at least
+// one file-evidence ref that exists as a regular file inside repoPath (the
+// resolved repo). With real findings Biome gets to try; its own readiness
+// gate and PR review stay the controls. When it says no, it returns every
+// reason that applies.
 func delegationDecision(f investigation.Findings, cfg config.DelegateConfig, repoPath string) (bool, []string) {
 	var reasons []string
 	if !cfg.Enabled || cfg.Agent == "" {
 		reasons = append(reasons, "delegation is turned off")
-	}
-	if len(f.SentryIssueIDs) == 0 {
-		reasons = append(reasons, "the alert has no Sentry issue to check the fix against")
-	}
-	if !f.Feasible {
-		reasons = append(reasons, "the analysis did not confirm a root cause")
-	}
-	if f.Confidence < cfg.MinConfidence {
-		reasons = append(reasons, fmt.Sprintf("confidence %.2f is below %.2f", f.Confidence, cfg.MinConfidence))
 	}
 	if strings.TrimSpace(f.ProposedSolution) == "" {
 		reasons = append(reasons, "there is no proposed solution")

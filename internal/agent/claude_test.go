@@ -718,3 +718,33 @@ func TestStdoutErrorDetail(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildArgs_DeniedBashPatternsMergeWithReadDenies(t *testing.T) {
+	args := buildArgs(RunOpts{
+		Prompt:             "investigate",
+		Permissions:        PermissionReadOnly,
+		DeniedReadPaths:    []string{"/a"},
+		DeniedBashPatterns: []string{"git * --output*", "git * --contents*"},
+	})
+	var denied string
+	n := 0
+	for i, a := range args {
+		if a == "--disallowedTools" && i+1 < len(args) {
+			denied = args[i+1]
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("want exactly one --disallowedTools flag, got %d", n)
+	}
+	want := "Read(///a/**),Bash(git * --output*),Bash(git * --contents*)"
+	if denied != want {
+		t.Errorf("denied tools = %q, want %q", denied, want)
+	}
+}
+
+func TestBuildArgs_DeniedBashPatternsAlone(t *testing.T) {
+	args := buildArgs(RunOpts{Prompt: "x", DeniedBashPatterns: []string{"git * --output*"}})
+	assertContains(t, args, "--disallowedTools")
+	assertContains(t, args, "Bash(git * --output*)")
+}

@@ -16,6 +16,15 @@ import (
 // a later phase; a nil syncer is valid here and simply skips the sync step.
 type RepoSyncer func(ctx context.Context, repo config.RepoConfig) error
 
+// gitHistoryCommands are the read-only git commands an investigation may run
+// (as Bash prefix rules), in the investigated repo's working directory.
+var gitHistoryCommands = []string{"git log", "git show", "git blame"}
+
+// gitDeniedPatterns carve the unsafe flags out of gitHistoryCommands:
+// --output writes a file, blame --contents reads any file (e.g. a secret
+// outside the repo), and --ext-diff runs an external program.
+var gitDeniedPatterns = []string{"git * --output*", "git * --contents*", "git * --ext-diff*"}
+
 // Runner drives a single read-only investigation agent run: it optionally
 // syncs the target repo, builds the merged investigation prompt, runs the
 // agent read-only against the repo, and parses the result into a Findings
@@ -107,6 +116,12 @@ func (r *Runner) Run(ctx context.Context, req Request) (*Findings, error) {
 		MCPConfigPath:   r.mcpConfigPath,
 		AllowedMCPTools: r.allowedMCPTools,
 		TraceTools:      true,
+		// Read-only git history (when a line changed, which commit, who).
+		// A bare prefix allow would also admit flags that write a file or
+		// read one outside the repo, so those are denied explicitly
+		// (verified against CLI 2.1.337: deny rules beat allow rules).
+		AllowedBashCommands: gitHistoryCommands,
+		DeniedBashPatterns:  gitDeniedPatterns,
 	}
 
 	slog.Debug("running investigation", "model", model, "repo", req.Repo.Name)

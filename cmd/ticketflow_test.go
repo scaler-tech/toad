@@ -37,6 +37,10 @@ type ticketflowTrackerFake struct {
 	// exercises preInvestigationTicketCheck's re-observation comment failing
 	// without crashing the flow (it's logged and swallowed).
 	postErr error
+	// comments records every PostComment body, in order.
+	comments []string
+	// status, when set, is what GetIssueStatus returns (delegate, state).
+	status *issuetracker.IssueStatus
 
 	// refs and detailsByID, when set, make ExtractAllIssueRefs/GetIssueDetails
 	// behave like a real tracker instead of the embedded NoopTracker's
@@ -96,8 +100,9 @@ func (f *ticketflowTrackerFake) CreateIssue(_ context.Context, opts issuetracker
 	return ref, nil
 }
 
-func (f *ticketflowTrackerFake) PostComment(context.Context, *issuetracker.IssueRef, string) error {
+func (f *ticketflowTrackerFake) PostComment(_ context.Context, _ *issuetracker.IssueRef, body string) error {
 	f.commentCalls++
+	f.comments = append(f.comments, body)
 	if f.postErr != nil {
 		return f.postErr
 	}
@@ -355,8 +360,8 @@ func TestRunTriggeredInvestigation_DuplicateSentryKeySkipsInvestigation(t *testi
 		IssueID:     "TOAD-EXISTING",
 		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
 		Source:      "auto",
-		CreatedAt:   time.Now(),
-		LastSeenAt:  time.Now(),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour), // past the 1h comment limit
 	}); err != nil {
 		t.Fatalf("seeding ticket index: %v", err)
 	}
@@ -489,8 +494,8 @@ func TestRunTriggeredInvestigation_ReObservationPostCommentErrorDoesNotCrashFlow
 		IssueID:     "TOAD-EXISTING",
 		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
 		Source:      "auto",
-		CreatedAt:   time.Now(),
-		LastSeenAt:  time.Now(),
+		CreatedAt:   time.Now().Add(-2 * time.Hour),
+		LastSeenAt:  time.Now().Add(-2 * time.Hour), // past the 1h comment limit
 	}); err != nil {
 		t.Fatalf("seeding ticket index: %v", err)
 	}
@@ -1912,5 +1917,99 @@ func TestSplitDataSources(t *testing.T) {
 	}
 	if d, u := (flowDeps{}).sources(); d != nil || u != nil {
 		t.Fatal("nil dataSources must yield nil, nil")
+	}
+}
+
+func (f *ticketflowTrackerFake) GetIssueStatus(context.Context, *issuetracker.IssueRef) (*issuetracker.IssueStatus, error) {
+	return f.status, nil
+}
+
+// seedExisting indexes TOAD-EXISTING under sentry:BILLING-42, last seen at
+// lastSeen.
+func seedExisting(t *testing.T, db *state.DB, lastSeen time.Time) {
+	t.Helper()
+	if err := db.UpsertTicketIndex(&state.TicketIndexEntry{
+		ExternalKey: "sentry:BILLING-42",
+		IssueID:     "TOAD-EXISTING",
+		IssueURL:    "https://linear.app/toad/issue/TOAD-EXISTING",
+		Source:      "auto",
+		CreatedAt:   lastSeen,
+		LastSeenAt:  lastSeen,
+	}); err != nil {
+		t.Fatalf("seeding ticket index: %v", err)
+	}
+}
+
+func runPrecheck(t *testing.T, sm *state.Manager, deps flowDeps) triggeredOutcome {
+	t.Helper()
+	msg := &islack.IncomingMessage{Channel: "C12", Timestamp: "1300.5", SentryRefs: []string{"BILLING-42"},
+		Text: "same issue again", IsBot: true, BotID: "B_SENTRY"}
+	result := &triage.Result{Category: "bug", Confidence: 0.9, Summary: "same issue again", Actionable: true}
+	if !sm.Claim(msg.ThreadTS()) {
+		t.Fatal("claim")
+	}
+	return runTriggeredInvestigation(context.Background(), msg, result, "eng-alerts", msg.ThreadTS(), deps, nil, true)
+}
+
+// The pre-check's re-observation comment links the NEW report's Slack
+// message — not the ticket it is posted on (it used to say "see <itself>").
+func TestPrecheck_CommentLinksNewReport(t *testing.T) {
+	db, sm, tracker, provider, deps := setupTriggeredTest(t, highConfidenceSentryFindings, autoFileCfg())
+	deps.ticketEngine = ticket.New(tracker, db, autoFileCfg(), func(ch, ts string) (string, error) {
+		return "https://slack.example/" + ch + "/" + ts, nil
+	})
+	seedExisting(t, db, time.Now().Add(-2*time.Hour))
+
+	out := runPrecheck(t, sm, deps)
+	if out.Kind != outcomeIdempotentHit || len(provider.RunCalls) != 0 {
+		t.Fatalf("want an idempotent hit with no investigation, got %v (runs=%d)", out.Kind, len(provider.RunCalls))
+	}
+	if len(tracker.comments) != 1 {
+		t.Fatalf("want 1 comment, got %d", len(tracker.comments))
+	}
+	c := tracker.comments[0]
+	if !strings.Contains(c, "https://slack.example/C12/1300.5") || strings.Contains(c, "see TOAD-EXISTING") {
+		t.Errorf("comment must link the new report, not the ticket itself:\n%s", c)
+	}
+}
+
+// Same rules as every other re-observation: no comment on a ticket
+// delegated to an agent, none within an hour of the last observation.
+func TestPrecheck_CommentRules(t *testing.T) {
+	t.Run("delegated", func(t *testing.T) {
+		db, sm, tracker, _, deps := setupTriggeredTest(t, highConfidenceSentryFindings, autoFileCfg())
+		tracker.status = &issuetracker.IssueStatus{State: "In Progress", StateType: "started", DelegateName: "Biome"}
+		seedExisting(t, db, time.Now().Add(-2*time.Hour))
+		if out := runPrecheck(t, sm, deps); out.Kind != outcomeIdempotentHit {
+			t.Fatalf("want idempotent hit, got %v", out.Kind)
+		}
+		if len(tracker.comments) != 0 {
+			t.Errorf("must not comment on a delegated ticket, got %q", tracker.comments)
+		}
+	})
+	t.Run("within an hour", func(t *testing.T) {
+		db, sm, tracker, _, deps := setupTriggeredTest(t, highConfidenceSentryFindings, autoFileCfg())
+		seedExisting(t, db, time.Now().Add(-10*time.Minute))
+		if out := runPrecheck(t, sm, deps); out.Kind != outcomeIdempotentHit {
+			t.Fatalf("want idempotent hit, got %v", out.Kind)
+		}
+		if len(tracker.comments) != 0 {
+			t.Errorf("must not comment within the hour, got %q", tracker.comments)
+		}
+	})
+}
+
+// A completed ticket does not count as tracked: the report is investigated
+// again so the filing path can open a regression ticket.
+func TestPrecheck_CompletedTicketIsNotAHit(t *testing.T) {
+	db, sm, tracker, provider, deps := setupTriggeredTest(t, highConfidenceSentryFindings, autoFileCfg())
+	tracker.status = &issuetracker.IssueStatus{State: "Done", StateType: "completed"}
+	seedExisting(t, db, time.Now().Add(-48*time.Hour))
+	out := runPrecheck(t, sm, deps)
+	if out.Kind == outcomeIdempotentHit {
+		t.Fatalf("a completed ticket must not short-circuit the investigation (reply %q)", out.ReplyText)
+	}
+	if len(provider.RunCalls) != 1 {
+		t.Errorf("want a fresh investigation, got %d runs", len(provider.RunCalls))
 	}
 }

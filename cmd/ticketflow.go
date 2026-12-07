@@ -529,9 +529,11 @@ func buildTicketContextBlock(details []issuetracker.IssueDetails) string {
 // empty, e.g. because the caller hasn't corroborated a Sentry reference for
 // this report. A hit means a ticket already tracks this exact
 // problem, so a fresh (expensive) investigation would be redundant: this
-// posts a re-observation comment on the existing ticket and returns its
-// index entry so the caller can reply with the link and skip investigating
-// entirely.
+// re-observes the existing ticket through engine.Reobserve (the same comment
+// rules as every flow; the comment links the new report at reportTS) and
+// returns its index entry so the caller can reply with the link and skip
+// investigating entirely. A completed ticket is not a hit: it returns nil,
+// so a fresh investigation runs and filing can open a regression ticket.
 //
 // A GetTicketIndex error (a DB hiccup, as opposed to a clean miss which
 // returns nil, nil) does NOT block the caller from proceeding to a fresh
@@ -540,8 +542,8 @@ func buildTicketContextBlock(details []issuetracker.IssueDetails) string {
 // window carried from Task 12's review (CreateIssue can succeed while the
 // index upsert fails): the worst case here is a possible duplicate ticket,
 // never a silently dropped report.
-func preInvestigationTicketCheck(ctx context.Context, db *state.DB, tracker issuetracker.Tracker,
-	sentryRefs []string, channel, threadTS string) *state.TicketIndexEntry {
+func preInvestigationTicketCheck(ctx context.Context, db *state.DB, engine *ticket.Engine,
+	sentryRefs []string, channel, threadTS, reportTS string) *state.TicketIndexEntry {
 	if db == nil {
 		return nil
 	}
@@ -557,10 +559,22 @@ func preInvestigationTicketCheck(ctx context.Context, db *state.DB, tracker issu
 		return nil
 	}
 
-	ref := &issuetracker.IssueRef{Provider: "linear", ID: existing.IssueID, URL: existing.IssueURL}
-	comment := fmt.Sprintf("**Toad re-observed this issue**\n\nAnother report came in on this thread before a fresh investigation ran — see %s.", existing.IssueID)
-	if err := tracker.PostComment(ctx, ref, comment); err != nil {
-		slog.Warn("failed to post re-observation comment during idempotency pre-check", "issue", existing.IssueID, "error", err)
+	if engine == nil {
+		return existing
+	}
+	// The engine's re-observation applies the same rules as every other
+	// flow: no comment on a delegated or canceled ticket, at most one per
+	// hour, and a link to the new report (reportTS) when Slack gives one.
+	note := investigation.Findings{Reasoning: "Another report of this issue came in on Slack. Toad did not investigate it again, because this ticket already tracks it."}
+	_, err = engine.Reobserve(ctx, existing, note, channel, reportTS, ticket.Source(existing.Source))
+	switch {
+	case errors.Is(err, ticket.ErrNotOpen):
+		// The ticket is completed (or the row went away): not tracked any
+		// more, so a fresh investigation runs and the filing path can open
+		// a regression ticket.
+		return nil
+	case err != nil:
+		slog.Warn("re-observation during idempotency pre-check failed", "issue", existing.IssueID, "error", err)
 	}
 	return existing
 }
@@ -840,7 +854,7 @@ func runTriggeredInvestigation(
 
 	// Idempotency pre-check: skip a fresh, expensive investigation entirely
 	// when a ticket already tracks this exact problem.
-	if existing := preInvestigationTicketCheck(ctx, db, deps.tracker, sentryRefsForCheck, msg.Channel, threadTS); existing != nil {
+	if existing := preInvestigationTicketCheck(ctx, db, deps.ticketEngine, sentryRefsForCheck, msg.Channel, threadTS, msg.Timestamp); existing != nil {
 		return triggeredOutcome{
 			Kind:      outcomeIdempotentHit,
 			ReplyText: fmt.Sprintf(":ticket: Already tracked as %s: %s", existing.IssueID, existing.IssueURL),

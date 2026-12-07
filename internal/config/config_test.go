@@ -908,7 +908,7 @@ func TestIncidentDefaults(t *testing.T) {
 	if o.HistoryDays != 365 || o.HalfLifeDays != 90 || o.ClearShare != 0.5 || o.MinWeight != 1.0 || o.RelatedDays != 180 {
 		t.Errorf("bad owner defaults: %+v", o)
 	}
-	if i.Delegate.Enabled || i.Delegate.Agent != "Biome" || i.Delegate.MinConfidence != 0.8 {
+	if i.Delegate.Enabled || i.Delegate.Agent != "Biome" {
 		t.Errorf("bad delegate defaults: %+v", i.Delegate)
 	}
 }
@@ -924,7 +924,7 @@ func TestIncidentPartialYAMLKeepsDefaults(t *testing.T) {
 		t.Errorf("overrides lost: %+v", i)
 	}
 	if i.Model != "claude-fable-5-2" || i.TimeoutMin != 15 || i.MaxPerHour != 12 ||
-		i.Owners.HalfLifeDays != 90 || i.Owners.ClearShare != 0.5 || i.Delegate.Agent != "Biome" || i.Delegate.MinConfidence != 0.8 {
+		i.Owners.HalfLifeDays != 90 || i.Owners.ClearShare != 0.5 || i.Delegate.Agent != "Biome" {
 		t.Errorf("defaults lost on partial YAML: %+v", i)
 	}
 }

@@ -120,3 +120,30 @@ func TestRouting_ModeOffUsesBotIntake(t *testing.T) {
 		t.Error("mode off must keep today's bot-intake routing")
 	}
 }
+
+// TestIsSentryActivityNotice: Sentry posts status changes (assigned,
+// resolved, ...) into the alert thread with an activity_notification link —
+// including the assignment toad itself makes after filing. They report a
+// change someone already made, so they must never reach triage or digest.
+// Real alerts carry referrer=issue-slack and must still pass.
+func TestIsSentryActivityNotice(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  islack.IncomingMessage
+		want bool
+	}{
+		{"toad's own assignment", islack.IncomingMessage{IsBot: true, ThreadTimestamp: "1.0",
+			Text: "<mailto:toad-3ee7f4@proxy-user.sentry.io|toad-3ee7f4@proxy-user.sentry.io> assigned <https://scaler-lf.sentry.io/issues/7846842376/?referrer=activity_notification&amp;notification_uuid=x|EXCEL-SERVICE-5F> to <mailto:leander@example.com|leander@example.com>"}, true},
+		{"human resolve", islack.IncomingMessage{IsBot: true, ThreadTimestamp: "1.0",
+			Text: "<mailto:ika@example.com|ika@example.com> marked <https://scaler-lf.sentry.io/issues/7291622575/?referrer=activity_notification&amp;notification_uuid=y|SCALER-VUE-FRONTEND-1AR> as resolved"}, true},
+		{"real alert", islack.IncomingMessage{IsBot: true,
+			Text: "🔴 <https://scaler-lf.sentry.io/issues/7876597922/?environment=production&amp;referrer=issue-slack|*FatalError*>"}, false},
+		{"human quoting a notice", islack.IncomingMessage{IsBot: false, ThreadTimestamp: "1.0",
+			Text: "why was this ?referrer=activity_notification assigned to me"}, false},
+	}
+	for _, c := range cases {
+		if got := isSentryActivityNotice(&c.msg); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

@@ -246,7 +246,6 @@ agent:
 #   delegate:
 #     enabled: false
 #     agent: "Biome"
-#     min_confidence: 0.8
 
 # ──────────────────────────────────────────────
 # Logging

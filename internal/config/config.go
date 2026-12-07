@@ -211,10 +211,12 @@ type RosterMember struct {
 func (m RosterMember) IsActive() bool { return m.Active == nil || *m.Active }
 
 // DelegateConfig controls handing incident tickets to a Linear agent.
+// It has no confidence threshold: the decision rests on the findings (a
+// proposed solution and code evidence that exists), not on a model score.
+// An old delegate.min_confidence key in a config file is ignored.
 type DelegateConfig struct {
-	Enabled       bool    `yaml:"enabled"`
-	Agent         string  `yaml:"agent"`
-	MinConfidence float64 `yaml:"min_confidence"`
+	Enabled bool   `yaml:"enabled"`
+	Agent   string `yaml:"agent"`
 }
 
 // IsIncidentChannel returns the channel's config when name is an incident
@@ -312,8 +314,7 @@ func defaults() *Config {
 				RelatedDays:  180,
 			},
 			Delegate: DelegateConfig{
-				Agent:         "Biome",
-				MinConfidence: 0.8,
+				Agent: "Biome",
 			},
 		},
 	}

@@ -43,7 +43,7 @@ func setupReanalyzeTest(t *testing.T) (*agent.MockProvider, *reanalyzeTracker, f
 	}
 	deps.tracker = tracker
 	deps.ticketEngine = ticket.New(tracker, db, autoFileCfg(), nil)
-	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome", MinConfidence: 0.8}
+	deps.incident.Delegate = config.DelegateConfig{Enabled: true, Agent: "Biome"}
 	seedIncidentRepo(t, deps)
 
 	out := runIncident(context.Background(), incidentMsg("150.1"), incidentCh, "incidents", deps, nil, nil)

@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,19 @@ func TestRun_BuildsExpectedRunOpts(t *testing.T) {
 	}
 	if len(opts.AllowedMCPTools) != 1 || opts.AllowedMCPTools[0] != "mcp__sentry__*" {
 		t.Errorf("expected AllowedMCPTools passed through, got %v", opts.AllowedMCPTools)
+	}
+
+	// Read-only git history: allowed by prefix, with the flags that write a
+	// file (--output) or read an arbitrary file (blame --contents) denied.
+	for _, c := range []string{"git log", "git show", "git blame"} {
+		if !slices.Contains(opts.AllowedBashCommands, c) {
+			t.Errorf("AllowedBashCommands = %v, want it to contain %q", opts.AllowedBashCommands, c)
+		}
+	}
+	for _, p := range []string{"git * --output*", "git * --contents*"} {
+		if !slices.Contains(opts.DeniedBashPatterns, p) {
+			t.Errorf("DeniedBashPatterns = %v, want it to contain %q", opts.DeniedBashPatterns, p)
+		}
 	}
 
 	wantDirs := map[string]bool{"/repos/billing-service": true, "/repos/web-app": true}
@@ -374,5 +388,12 @@ func TestBuildPrompt_NoSeerRule(t *testing.T) {
 		if strings.Contains(p, "Seer") {
 			t.Errorf("prompt (incident=%v) mentions Seer", inc)
 		}
+	}
+}
+
+func TestBuildPrompt_GitHistoryRule(t *testing.T) {
+	p := buildPrompt(Request{Text: "x", Repo: testRepo()})
+	if !strings.Contains(p, `"git log", "git show" and "git blame"`) || !strings.Contains(p, `no "git -C"`) {
+		t.Errorf("prompt must tell the agent how to run git history commands:\n%s", p)
 	}
 }

@@ -213,13 +213,18 @@ func buildArgs(opts RunOpts) []string {
 		args = append(args, "--allowedTools", tools)
 	}
 
-	if len(opts.DeniedReadPaths) > 0 {
-		denied := make([]string, 0, len(opts.DeniedReadPaths))
+	if len(opts.DeniedReadPaths) > 0 || len(opts.DeniedBashPatterns) > 0 {
+		denied := make([]string, 0, len(opts.DeniedReadPaths)+len(opts.DeniedBashPatterns))
 		for _, p := range opts.DeniedReadPaths {
 			// "//" anchors the rule to an absolute filesystem path (Claude
 			// Code permission-rule syntax) rather than one relative to the
 			// project/settings directory.
 			denied = append(denied, fmt.Sprintf("Read(//%s/**)", p))
+		}
+		// Deny rules win over allow rules, so these carve dangerous flags
+		// out of an otherwise allowed command prefix.
+		for _, p := range opts.DeniedBashPatterns {
+			denied = append(denied, "Bash("+p+")")
 		}
 		args = append(args, "--disallowedTools", strings.Join(denied, ","))
 	}

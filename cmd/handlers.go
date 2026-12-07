@@ -70,6 +70,16 @@ func handleMessage(
 	// Human messages and bot thread replies keep the routing below. Already
 	// in a per-message goroutine; runInvestigation bounds the slow part with
 	// investigateSem.
+	// SENTRY ACTIVITY NOTICES: Sentry posts status changes (assigned,
+	// resolved, ...) into the alert thread — including the assignment toad
+	// makes itself after filing. They report a change someone already made,
+	// so neither triage nor digest may treat them as a new report (they used
+	// to start a second investigation of an already-filed alert).
+	if isSentryActivityNotice(msg) {
+		slog.Debug("handler: skipping Sentry activity notice", "channel", channelName, "thread", msg.ThreadTimestamp)
+		return
+	}
+
 	if ch, ok := incidentRoute(msg, channelName, botAllowlist, deps.incident); ok {
 		slog.Info("handler: incident alert", "channel", channelName, "bot_id", msg.BotID)
 		handleIncident(ctx, msg, ch, slackClient, deps, channelName)
