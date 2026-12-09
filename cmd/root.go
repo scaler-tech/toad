@@ -345,6 +345,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		deps.incidentSem = make(chan struct{}, 1)
 		deps.incidentMemory = newIncidentMemory(time.Now)
 		deps.sentryAssigner = newSentryAssigner(cfg.Incident.SentryAssign)
+		deps.slackUserByEmail = slackClient.LookupUserIDByEmail
 	}
 
 	// 9. Initialize MCP server if enabled (started after context is created below)

@@ -654,17 +654,43 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 		countIncidentFiled(deps.stateManager.DB(), findings, fallbackCause != "")
 	}
 	reply := composeIncidentFiledReply(*findings, res, decision)
+	ownerLine := "_owner via " + decision.Reason + "_"
 	if res != nil && !res.AlreadyExisted && len(sentryRefs) > 0 {
 		if line := assignSentryIssue(ctx, deps.sentryAssigner, sentryRefs[0], decision); line != "" {
 			// Under the owner line, not after the analysis.
-			ownerLine := "_owner via " + decision.Reason + "_"
 			reply = strings.Replace(reply, ownerLine, ownerLine+line, 1)
+		}
+	}
+	if res != nil && !res.AlreadyExisted {
+		if line := ownerMentionLine(deps.slackUserByEmail, decision); line != "" {
+			// Above the owner line, so the mention reads first.
+			reply = strings.Replace(reply, ownerLine, line+"\n"+ownerLine, 1)
 		}
 	}
 	if fallbackCause != "" && (res == nil || !res.AlreadyExisted) {
 		reply = incidentFallbackReplyPrefix + "\n\n" + strings.TrimRight(reply, "\n")
 	}
 	return &incidentOutcome{ReplyText: reply}
+}
+
+// ownerMentionLine is the reply line that @mentions the human owner of a
+// newly filed incident ticket in Slack, or "" when there is no human owner,
+// no lookup, or the owner has no Slack account (best effort: a lookup error
+// is only logged).
+func ownerMentionLine(lookup func(string) (string, error), d owner.Decision) string {
+	if lookup == nil || d.Method == owner.MethodNone || d.Email == "" {
+		return ""
+	}
+	id, err := lookup(d.Email)
+	if err != nil {
+		slog.Warn("slack owner lookup failed", "owner", d.Email, "error", err)
+		return ""
+	}
+	if id == "" {
+		slog.Info("incident owner has no Slack account, not mentioning", "owner", d.Email)
+		return ""
+	}
+	return "<@" + id + "> this ticket is yours."
 }
 
 // incidentRequest builds the incident investigation request for an alert.

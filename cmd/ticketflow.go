@@ -220,6 +220,10 @@ type flowDeps struct {
 	// sentryAssigner sets the Sentry issue's assignee to the owner of a
 	// newly filed incident ticket. nil = off (incident.sentry_assign).
 	sentryAssigner sentryAssigner
+	// slackUserByEmail resolves an incident owner's email to a Slack user
+	// ID ("" = no such member) so the reply can @mention them. nil = no
+	// mention.
+	slackUserByEmail func(email string) (string, error)
 	// incidentSem bounds concurrent incident investigations (capacity 1,
 	// built in root.go when the incident flow is on). It is separate from
 	// investigateSem so an incident never waits behind — or starves —

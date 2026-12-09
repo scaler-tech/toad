@@ -69,6 +69,8 @@ type Client struct {
 	channelNames     map[string]string    // channelID → name cache
 	channelIDsByName map[string]string    // channel name → ID cache (reverse of channelNames)
 	channelNamesMu   sync.RWMutex
+	userIDsByEmail   map[string]string // lowercased email → user ID ("" = not in the workspace)
+	userIDsByEmailMu sync.Mutex
 	// onReady, if set via SetOnReady, is invoked once by Run() right after
 	// channel join/resolution completes and before the Socket Mode event
 	// loop starts. Used by the daemon to publish an initial known-channels
@@ -105,6 +107,7 @@ func NewClient(cfg config.SlackConfig) *Client {
 		replies:          make(map[string]time.Time),
 		channelNames:     make(map[string]string),
 		channelIDsByName: make(map[string]string),
+		userIDsByEmail:   make(map[string]string),
 	}
 }
 
@@ -276,6 +279,35 @@ func (c *Client) GetUserEmail(userID string) (string, error) {
 		return "", fmt.Errorf("user %s has no email in profile (missing users:read.email scope?)", userID)
 	}
 	return u.Profile.Email, nil
+}
+
+// LookupUserIDByEmail returns the Slack user ID of the workspace member with
+// email (users.lookupByEmail, needs the users:read.email scope). It returns
+// "" with a nil error when no member has that email. Results, misses
+// included, are cached for the life of the process.
+func (c *Client) LookupUserIDByEmail(email string) (string, error) {
+	key := strings.ToLower(strings.TrimSpace(email))
+	if key == "" {
+		return "", nil
+	}
+	c.userIDsByEmailMu.Lock()
+	id, ok := c.userIDsByEmail[key]
+	c.userIDsByEmailMu.Unlock()
+	if ok {
+		return id, nil
+	}
+	u, err := c.api.GetUserByEmail(key)
+	if err != nil {
+		if err.Error() != "users_not_found" {
+			return "", fmt.Errorf("looking up Slack user by email: %w", err)
+		}
+	} else if !u.Deleted {
+		id = u.ID
+	}
+	c.userIDsByEmailMu.Lock()
+	c.userIDsByEmail[key] = id
+	c.userIDsByEmailMu.Unlock()
+	return id, nil
 }
 
 // GetUserDisplayName resolves a Slack user ID to a human-readable name,
