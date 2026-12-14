@@ -594,6 +594,17 @@ func runIncident(ctx context.Context, msg *islack.IncomingMessage, ch config.Inc
 	findings.LinearProject = ch.Project
 	findings.LinearAssignees = nil
 
+	// Another Sentry issue with the same problem (same trace, or the same
+	// root cause on another code path) may already have an open ticket: add
+	// the alert there instead of filing a duplicate.
+	if fallbackCause == "" {
+		if rel := findRelatedIncidentTicket(ctx, deps, findings, msg.Channel, threadTS); rel != nil {
+			if out := linkIncident(ctx, deps, msg, findings, rel, threadTS, guard, len(sentryRefs) > 0); out != nil {
+				return out
+			}
+		}
+	}
+
 	repoPath := incidentRepoPath(deps, findings, repo)
 	decision := pickIncidentOwner(ctx, deps, findings, repoPath)
 	if decision.Method == owner.MethodNone || decision.Email == "" {

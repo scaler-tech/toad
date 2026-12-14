@@ -89,3 +89,33 @@ func TestAssign_HTTPErrorSurfaces(t *testing.T) {
 		t.Errorf("err = %v, want HTTP 401", err)
 	}
 }
+
+func TestIssueID_ResolvesShortIDOnceAndPassesNumeric(t *testing.T) {
+	var gets int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/0/organizations/acme/issues/SCALER-PLATFORM-21R/" {
+			atomic.AddInt32(&gets, 1)
+			w.Write([]byte(`{"id":"7221687001","shortId":"SCALER-PLATFORM-21R"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "acme", "tok")
+
+	for i := 0; i < 2; i++ {
+		id, err := c.IssueID(context.Background(), "SCALER-PLATFORM-21R")
+		if err != nil || id != "7221687001" {
+			t.Fatalf("IssueID = %q, %v", id, err)
+		}
+	}
+	if gets != 1 {
+		t.Errorf("GETs = %d, want 1 (cached)", gets)
+	}
+	if id, err := c.IssueID(context.Background(), "7400588073"); err != nil || id != "7400588073" {
+		t.Errorf("numeric = %q, %v", id, err)
+	}
+	if _, err := c.IssueID(context.Background(), "NOPE-1"); err == nil {
+		t.Error("unknown issue must error")
+	}
+}

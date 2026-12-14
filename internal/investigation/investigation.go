@@ -27,7 +27,14 @@ type Findings struct {
 	Confidence         float64    `json:"confidence"`
 	Repo               string     `json:"repo"`
 	SentryIssueIDs     []string   `json:"sentry_issue_ids"`
-	IssueID            string     `json:"issue_id"` // existing Linear ref, if any
+	// RelatedSentryIssues lists OTHER Sentry issues the investigation found
+	// that share a trace with the alert's event or have the same root cause
+	// (short ids such as "SCALER-PLATFORM-21R", or numeric ids). Model
+	// output: the incident flow only uses it to look up tickets toad itself
+	// indexed, so a wrong entry can at most attach the alert to one open
+	// ticket instead of filing a new one.
+	RelatedSentryIssues []string `json:"related_sentry_issues"`
+	IssueID             string   `json:"issue_id"` // existing Linear ref, if any
 
 	// LinearTeam and LinearProject carry a filing destination the reporter
 	// EXPLICITLY named in the request ("file this in the ANA team", "create

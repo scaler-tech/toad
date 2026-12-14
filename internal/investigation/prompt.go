@@ -133,6 +133,7 @@ func buildRulesBlock(req Request) string {
 			`fill blockers with what you could not confirm and what the owner must check or decide; leave it empty only when the fix is ready to build`,
 			`cite data-source evidence with kind log (log group + query), metric (namespace/metric), query (Metabase database + query shape) or analytics (PostHog insight/query)`,
 			`bound every log or data query to the alert time ±2h — never run unbounded or open-ended time-range queries`,
+			`list in "related_sentry_issues" every OTHER Sentry issue you found that shares a trace with the alert's event or has the same root cause (its short id, e.g. SCALER-PLATFORM-21R); leave it empty when there is none — toad adds the alert to an open ticket for one of them instead of filing a duplicate, so list only issues with the same problem`,
 		)
 	}
 	// Never order the model to use a sentry server that is down.
@@ -195,6 +196,7 @@ Your final message MUST be exactly one JSON object matching this schema (all fie
   "confidence": 0.8,
   "repo": "billing-service",
   "sentry_issue_ids": ["BILL-4521"],
+  "related_sentry_issues": [],
   "issue_id": "BILL-2291",
   "linear_team": "",
   "linear_project": "",

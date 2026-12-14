@@ -330,6 +330,7 @@ type apiIncidentStats struct {
 	NotDelegated int            `json:"not_delegated"`
 	Fallback     int            `json:"fallback"`
 	Reanalyzed   int            `json:"reanalyzed"`
+	Linked       int            `json:"linked"`
 	NoTools      int            `json:"no_tools"`
 	Sources      map[string]int `json:"sources"`
 }
@@ -356,6 +357,7 @@ func buildIncidentStats(db *state.DB, cfg *config.Config, now time.Time) *apiInc
 		NotDelegated: sum("incident_not_delegated"),
 		Fallback:     sum("incident_fallback"),
 		Reanalyzed:   sum("incident_reanalyzed"),
+		Linked:       sum("incident_linked"),
 		NoTools:      sum("incident_no_tools"),
 		Sources:      map[string]int{},
 	}

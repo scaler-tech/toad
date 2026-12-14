@@ -224,6 +224,10 @@ type flowDeps struct {
 	// ID ("" = no such member) so the reply can @mention them. nil = no
 	// mention.
 	slackUserByEmail func(email string) (string, error)
+	// sentryIssues resolves a Sentry short id to its numeric issue id, so a
+	// related issue the investigation names can be matched to the ticket
+	// index (keyed on the alert's numeric id). nil = match as written only.
+	sentryIssues sentryIssueResolver
 	// incidentSem bounds concurrent incident investigations (capacity 1,
 	// built in root.go when the incident flow is on). It is separate from
 	// investigateSem so an incident never waits behind — or starves —

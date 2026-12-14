@@ -900,6 +900,7 @@
          <div class="kv"><span>Not delegated</span><b>${num(inc.not_delegated)}</b></div>
          <div class="kv"><span>Fallback (no analysis)</span><b>${num(inc.fallback)}</b></div>
          <div class="kv"><span>Fallback analyzed again</span><b>${num(inc.reanalyzed)}</b></div>
+         <div class="kv"><span>Added to a related ticket</span><b>${num(inc.linked)}</b></div>
          <div class="kv"><span>Investigations without tools</span><b>${num(inc.no_tools)}</b></div>
          <div class="kv"><span>Source usage</span><span class="val-mono" style="white-space:normal;overflow-wrap:anywhere;text-align:right">${src.length?src.map(([n,c])=>`${esc(n)} ${num(c)}`).join(" · "):"-"}</span></div>`;
     }

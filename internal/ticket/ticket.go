@@ -295,6 +295,93 @@ func (e *Engine) Reobserve(ctx context.Context, entry *state.TicketIndexEntry, f
 	return result, err
 }
 
+// Link attaches a new external key (another Sentry issue with the same
+// problem) to the open ticket of target, so the alert is not filed twice: it
+// indexes newKey to target's issue and posts a link comment naming relatedRef
+// (the Sentry issue the investigation tied them by) with the Slack permalink.
+// Like reobserve it never comments on a delegated or canceled ticket, but it
+// is not throttled: a new Sentry issue is new information. It takes both
+// per-key locks (in key order) and re-reads target's row; a missing row or a
+// completed ticket returns ErrNotOpen and changes nothing.
+func (e *Engine) Link(ctx context.Context, target *state.TicketIndexEntry, newKey, relatedRef string,
+	f investigation.Findings, channel, threadTS, investigationID string, src Source) (*FileResult, error) {
+	if target == nil {
+		return nil, errors.New("link: nil ticket index entry")
+	}
+	if newKey == "" || newKey == target.ExternalKey {
+		return nil, fmt.Errorf("link: new key %q must differ from %q", newKey, target.ExternalKey)
+	}
+	first, second := target.ExternalKey, newKey
+	if second < first {
+		first, second = second, first
+	}
+	unlockFirst := e.lockKey(first)
+	defer unlockFirst()
+	unlockSecond := e.lockKey(second)
+	defer unlockSecond()
+
+	current, err := e.store.GetTicketIndex(target.ExternalKey)
+	if err != nil {
+		return nil, fmt.Errorf("looking up ticket index for %s: %w", target.ExternalKey, err)
+	}
+	if current == nil {
+		return nil, ErrNotOpen
+	}
+	status, statusErr := e.issueStatus(ctx, current)
+	if statusErr == nil && status != nil && status.IsCompleted() {
+		return nil, ErrNotOpen
+	}
+	ref := indexRef(current)
+
+	switch {
+	case statusErr == nil && status != nil && status.DelegateName != "":
+		slog.Info("ticket delegated to an agent, skipping link comment",
+			"issue", current.IssueID, "delegate", status.DelegateName)
+	case statusErr == nil && status != nil && status.IsDone():
+		slog.Info("ticket canceled, skipping link comment", "issue", current.IssueID, "state", status.State)
+	default:
+		comment := linkComment(f, relatedRef, e.resolvePermalink(channel, threadTS))
+		if err := e.tracker.PostComment(ctx, ref, comment); err != nil {
+			return nil, fmt.Errorf("posting link comment on %s: %w", current.IssueID, err)
+		}
+	}
+
+	now := e.now()
+	if err := e.store.UpsertTicketIndex(&state.TicketIndexEntry{
+		ExternalKey:     newKey,
+		IssueID:         current.IssueID,
+		IssueURL:        current.IssueURL,
+		Source:          string(src),
+		InvestigationID: investigationID,
+		CreatedAt:       now,
+		LastSeenAt:      now,
+	}); err != nil {
+		return nil, fmt.Errorf("indexing %s to %s: %w", newKey, current.IssueID, err)
+	}
+	return &FileResult{Ref: ref, AlreadyExisted: true}, nil
+}
+
+// linkComment is the comment Link posts on the ticket a new alert joined.
+func linkComment(f investigation.Findings, relatedRef, permalink string) string {
+	var b strings.Builder
+	b.WriteString("**Toad linked another alert to this ticket**\n\n")
+	alert := strings.Join(nonBlankSentryIDs(f), ", ")
+	if alert == "" {
+		alert = "a new alert"
+	} else {
+		alert = "Sentry issue " + alert
+	}
+	fmt.Fprintf(&b, "The investigation of %s found the same problem as Sentry issue %s, so toad did not file a new ticket.", alert, relatedRef)
+	if title := strings.TrimSpace(f.Title); title != "" {
+		fmt.Fprintf(&b, " Its finding: %s.", strings.TrimRight(title, "."))
+	}
+	if permalink != "" {
+		b.WriteString("\n\n")
+		b.WriteString(permalink)
+	}
+	return b.String()
+}
+
 // Rewrite replaces the title and body of an indexed ticket with new
 // findings, sets delegate (an agent name, "" for none) as its delegate, and
 // points the index row at investigationID. It is the incident re-analysis

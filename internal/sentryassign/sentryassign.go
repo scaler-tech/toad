@@ -30,8 +30,9 @@ type Client struct {
 	token   string
 	http    *http.Client
 
-	mu    sync.Mutex
-	users map[string]string // lowercased email -> Sentry user id ("" = not a member)
+	mu     sync.Mutex
+	users  map[string]string // lowercased email -> Sentry user id ("" = not a member)
+	issues map[string]string // short id -> numeric issue id
 }
 
 // New builds a client for org at baseURL ("" = DefaultURL).
@@ -45,6 +46,7 @@ func New(baseURL, org, token string) *Client {
 		token:   token,
 		http:    &http.Client{Timeout: 15 * time.Second},
 		users:   map[string]string{},
+		issues:  map[string]string{},
 	}
 }
 
@@ -62,6 +64,56 @@ func (c *Client) Assign(ctx context.Context, issueID, email string) error {
 	path := fmt.Sprintf("/api/0/organizations/%s/issues/%s/", url.PathEscape(c.org), url.PathEscape(issueID))
 	_, err = c.do(ctx, http.MethodPut, path, body)
 	return err
+}
+
+// IssueID returns the numeric issue id for ref, a short id (e.g.
+// "SCALER-PLATFORM-21R") or a numeric id, which is returned as is. Hits are
+// cached for the process lifetime. It is a read (the token's event:write
+// scope covers it).
+func (c *Client) IssueID(ctx context.Context, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("sentry issue id: empty ref")
+	}
+	if isNumeric(ref) {
+		return ref, nil
+	}
+	c.mu.Lock()
+	id, ok := c.issues[ref]
+	c.mu.Unlock()
+	if ok {
+		return id, nil
+	}
+	path := fmt.Sprintf("/api/0/organizations/%s/issues/%s/", url.PathEscape(c.org), url.PathEscape(ref))
+	data, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return "", err
+	}
+	var issue struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(data, &issue); err != nil {
+		return "", fmt.Errorf("sentry issue %s: %w", ref, err)
+	}
+	if !isNumeric(issue.ID) {
+		return "", fmt.Errorf("sentry issue %s: no numeric id in response", ref)
+	}
+	c.mu.Lock()
+	c.issues[ref] = issue.ID
+	c.mu.Unlock()
+	return issue.ID, nil
+}
+
+func isNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // userID resolves email to a Sentry user id via the org member list, cached
