@@ -171,6 +171,31 @@ type IncidentConfig struct {
 	Delegate   DelegateConfig             `yaml:"delegate"`
 	// SentryAssign sets the Sentry issue's assignee to the ticket owner.
 	SentryAssign SentryAssignConfig `yaml:"sentry_assign"`
+	// PRDigest is the daily Slack list of incident PRs waiting for review.
+	PRDigest PRDigestConfig `yaml:"pr_digest"`
+}
+
+// PRDigestConfig controls the weekday digest of incident tickets whose PR is
+// open for more than MinAgeHours, or that are delegated with no PR yet. It
+// runs only when the incident flow is on.
+type PRDigestConfig struct {
+	// Channel is the channel NAME to post in; empty = release_notes.channel,
+	// "off" = no digest.
+	Channel     string `yaml:"channel"`
+	HourUTC     int    `yaml:"hour_utc"`      // post at or after this UTC hour, Monday to Friday; default 8
+	MinAgeHours int    `yaml:"min_age_hours"` // list a PR open at least this long; default 24
+}
+
+// PRDigestChannel is the channel the PR digest posts in, or "" when it is off.
+func (c *Config) PRDigestChannel() string {
+	ch := strings.TrimSpace(c.Incident.PRDigest.Channel)
+	switch {
+	case c.Incident.Mode == "" || c.Incident.Mode == "off" || strings.EqualFold(ch, "off"):
+		return ""
+	case ch == "":
+		return strings.TrimSpace(c.ReleaseNotes.Channel)
+	}
+	return ch
 }
 
 // SentryAssignConfig controls assigning the Sentry issue of a newly filed
@@ -316,6 +341,7 @@ func defaults() *Config {
 			Delegate: DelegateConfig{
 				Agent: "Biome",
 			},
+			PRDigest: PRDigestConfig{HourUTC: 8, MinAgeHours: 24},
 		},
 	}
 }

@@ -852,6 +852,10 @@ func (lt *LinearTracker) CreateIssue(ctx context.Context, opts CreateIssueOpts) 
 	}, nil
 }
 
+// githubPRURLRe matches a GitHub pull request URL among an issue's
+// attachments.
+var githubPRURLRe = regexp.MustCompile(`^https://github\.com/[^/\s]+/[^/\s]+/pull/\d+/?$`)
+
 // GetIssueStatus fetches the current status and assignment info for a Linear issue.
 // Uses the issue's updatedAt as a proxy for assignment recency (Linear has no
 // first-class assignedAt field).
@@ -873,6 +877,7 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 				assignee { displayName email }
 				delegate { id name displayName }
 				updatedAt
+				attachments(first: 20) { nodes { url } }
 			}
 		}
 	}`
@@ -906,7 +911,12 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 					Name        string `json:"name"`
 					DisplayName string `json:"displayName"`
 				} `json:"delegate"`
-				UpdatedAt time.Time `json:"updatedAt"`
+				UpdatedAt   time.Time `json:"updatedAt"`
+				Attachments struct {
+					Nodes []struct {
+						URL string `json:"url"`
+					} `json:"nodes"`
+				} `json:"attachments"`
 			} `json:"nodes"`
 		} `json:"issues"`
 	}
@@ -924,6 +934,11 @@ func (lt *LinearTracker) GetIssueStatus(ctx context.Context, ref *IssueRef) (*Is
 		StateType:  node.State.Type,
 		InternalID: node.ID,
 		AssignedAt: node.UpdatedAt,
+	}
+	for _, a := range node.Attachments.Nodes {
+		if githubPRURLRe.MatchString(a.URL) {
+			status.PRURLs = append(status.PRURLs, a.URL)
+		}
 	}
 	if node.Assignee != nil {
 		status.AssigneeName = node.Assignee.DisplayName

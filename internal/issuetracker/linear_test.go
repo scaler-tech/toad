@@ -2227,3 +2227,34 @@ func TestUpdateIssue_HumanDelegateSkipped(t *testing.T) {
 		t.Errorf("a human must never be set as delegate, input = %v", input)
 	}
 }
+
+func TestGetIssueStatus_PRURLs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"issues": map[string]any{
+					"nodes": []map[string]any{{
+						"id":        "uuid-1",
+						"state":     map[string]any{"name": "In Progress", "type": "started"},
+						"updatedAt": "2026-03-01T12:00:00Z",
+						"attachments": map[string]any{"nodes": []map[string]any{
+							{"url": "https://github.com/scaler-tech/scaler-mono/pull/15029"},
+							{"url": "https://sentry.io/issues/123/"},
+							{"url": "https://github.com/scaler-tech/scaler-mono/issues/7"},
+						}},
+					}},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+	lt := &LinearTracker{apiToken: "token", httpClient: &http.Client{Transport: &rewriteTransport{url: srv.URL}}}
+
+	status, err := lt.GetIssueStatus(context.Background(), &IssueRef{ID: "PLF-7138"})
+	if err != nil || status == nil {
+		t.Fatalf("status = %+v, err = %v", status, err)
+	}
+	if len(status.PRURLs) != 1 || status.PRURLs[0] != "https://github.com/scaler-tech/scaler-mono/pull/15029" {
+		t.Errorf("PRURLs = %q, want only the pull request", status.PRURLs)
+	}
+}

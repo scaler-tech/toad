@@ -47,6 +47,7 @@ type IssueStatus struct {
 	DelegateName  string    // display name of the agent this issue is delegated to (Linear's native delegate field), empty if none
 	AssignedAt    time.Time // when the issue was last updated (proxy for assignment recency)
 	InternalID    string    // provider's internal UUID (needed for mutations)
+	PRURLs        []string  // GitHub pull requests attached to the issue (Linear's GitHub integration)
 }
 
 // IsDelegated reports whether the issue has been delegated to an agent (e.g.

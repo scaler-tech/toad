@@ -559,6 +559,22 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		}()
 	}
 
+	// Weekday digest of incident PRs waiting for review (cmd/prdigest.go).
+	if ch := cfg.PRDigestChannel(); ch != "" {
+		if _, isNoop := tracker.(issuetracker.NoopTracker); !isNoop {
+			d := &prDigest{
+				db: stateDB, tracker: tracker, lookupPR: ghPRLookup,
+				slackUser: slackClient.LookupUserIDByEmail, post: slackClient.PostToChannel,
+				channel: ch, cfg: cfg.Incident.PRDigest, now: time.Now,
+			}
+			bgWg.Add(1)
+			go func() {
+				defer bgWg.Done()
+				runPRDigest(ctx, d)
+			}()
+		}
+	}
+
 	// Announce a new toad version to release_notes.channel, if configured —
 	// exactly once per version, guarded by the last_announced_version
 	// setting (see announceReleaseIfNeeded, cmd/releasenotes.go). Started
