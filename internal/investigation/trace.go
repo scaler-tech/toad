@@ -112,6 +112,20 @@ func BuildTrace(calls []agent.ToolCall, duration time.Duration, costUSD float64,
 	return t
 }
 
+// SourcesLine renders only the per-source call counts ("sentry 2 · code 5"),
+// "" when no tool was called.
+func (t *Trace) SourcesLine() string {
+	parts := make([]string, 0, len(t.Sources))
+	for _, s := range t.Sources {
+		p := fmt.Sprintf("%s %d", s.Name, s.Calls)
+		if s.Errors > 0 {
+			p += fmt.Sprintf(" (%d failed)", s.Errors)
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, " · ")
+}
+
 // Summary renders one line for Slack and the ticket.
 func (t *Trace) Summary() string {
 	d := time.Duration(t.DurationMS) * time.Millisecond
@@ -125,13 +139,5 @@ func (t *Trace) Summary() string {
 	if len(t.Sources) == 0 {
 		return "no tools used — " + tail
 	}
-	parts := make([]string, 0, len(t.Sources))
-	for _, s := range t.Sources {
-		p := fmt.Sprintf("%s %d", s.Name, s.Calls)
-		if s.Errors > 0 {
-			p += fmt.Sprintf(" (%d failed)", s.Errors)
-		}
-		parts = append(parts, p)
-	}
-	return strings.Join(parts, " · ") + " — " + tail
+	return t.SourcesLine() + " — " + tail
 }

@@ -112,6 +112,7 @@ type VCSConfig struct {
 type AgentConfig struct {
 	Platform           string                     `yaml:"platform"`             // "claude" (default)
 	Model              string                     `yaml:"model"`                // default: "sonnet"
+	ResponderModel     string                     `yaml:"responder_model"`      // questions (Slack, Linear sessions); "" = Model
 	AppendSystemPrompt string                     `yaml:"append_system_prompt"` // extra instructions for all agent runs
 	MCPServers         map[string]MCPServerConfig `yaml:"mcp_servers"`
 	FallbackAPIKeyEnv  string                     `yaml:"fallback_api_key_env"`
@@ -668,4 +669,13 @@ func ResolvedVCS(repo *RepoConfig, global VCSConfig) VCSConfig {
 		result.BotUsernames = repo.VCS.BotUsernames
 	}
 	return result
+}
+
+// QuestionModel is the model that answers questions (the responder):
+// agent.responder_model, or agent.model when that is empty.
+func (a AgentConfig) QuestionModel() string {
+	if m := strings.TrimSpace(a.ResponderModel); m != "" {
+		return m
+	}
+	return a.Model
 }

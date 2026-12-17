@@ -227,7 +227,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 
 	ribbitEngine := ribbit.New(readOnlyProvider, cfg, tracker)
-	responderEngine := responder.New(readOnlyProvider, cfg.Agent.Model,
+	responderEngine := responder.New(readOnlyProvider, cfg.Agent.QuestionModel(),
 		time.Duration(cfg.Limits.TimeoutMinutes)*time.Minute, cfg.VCS)
 
 	// Separate concurrency pools: ribbits are fast (seconds), investigations are slow (minutes).
@@ -310,6 +310,17 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// Exact per-tool allowlist (or a server-wide wildcard when allowed_tools
 	// is empty); servers with unset variables are excluded.
 	allowedMCP := agent.AllowedMCPToolNames(cfg.Agent.MCPServers, mcpInvalid)
+
+	// Questions (Slack ribbit, Linear sessions, the MCP ask tool) get the
+	// same data sources as investigations, so an answer can rest on Sentry,
+	// logs or data and not only on the code.
+	responderTools := responder.Tools{
+		MCPConfigPath:   mcpPath,
+		AllowedMCPTools: allowedMCP,
+		DataSources:     newDataSources(cfg.Agent.MCPServers, mcpMonitor),
+	}
+	ribbitEngine.SetTools(responderTools)
+	responderEngine.SetTools(responderTools)
 
 	// repoSync tracks the outcome of every repo sync attempt (this
 	// pre-investigation sync and the periodic background sync below) so the

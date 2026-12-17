@@ -7,6 +7,8 @@ package responder
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/scaler-tech/toad/internal/investigation"
 )
 
 // TicketUpdate is a proposed safe ticket edit. Toad's code — never the
@@ -29,6 +31,10 @@ type Envelope struct {
 	TicketUpdate    *TicketUpdate `json:"ticket_update"`
 	DidInvestigate  bool          `json:"did_investigate"`
 	FindingsSummary string        `json:"findings_summary"`
+
+	// Trace is what the run called, set by the engine from the recorded
+	// tool calls; the model can never set it.
+	Trace *investigation.Trace `json:"-"`
 }
 
 // ParseEnvelope extracts the envelope from agent output. It tolerates prose

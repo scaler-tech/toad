@@ -128,9 +128,9 @@ func TestRespond_VCSBashWiring(t *testing.T) {
 	if len(opts.AllowedBashCommands) == 0 {
 		t.Fatal("expected AllowedBashCommands to be set")
 	}
-	// All commands should start with "gh " and be read-only subcommands
+	// All commands should be read-only gh subcommands or git history
 	for _, cmd := range opts.AllowedBashCommands {
-		if !strings.HasPrefix(cmd, "gh ") {
+		if !strings.HasPrefix(cmd, "gh ") && !isGitHistory(cmd) {
 			t.Errorf("expected all commands to start with 'gh ', got %q", cmd)
 		}
 	}
@@ -165,7 +165,7 @@ func TestRespond_VCSBashWiring_GitLab(t *testing.T) {
 		t.Fatal("expected AllowedBashCommands to be set for gitlab")
 	}
 	for _, cmd := range opts.AllowedBashCommands {
-		if !strings.HasPrefix(cmd, "glab ") {
+		if !strings.HasPrefix(cmd, "glab ") && !isGitHistory(cmd) {
 			t.Errorf("expected all commands to start with 'glab ', got %q", cmd)
 		}
 	}
@@ -536,4 +536,10 @@ func TestPrompt_IncludesProseStyleRules(t *testing.T) {
 	if !strings.Contains(prompt, agent.ProseStyleRules) {
 		t.Error("expected the shared prose style rules in the ribbit prompt")
 	}
+}
+
+// isGitHistory reports the read-only git history commands every responder
+// run may use besides the VCS CLI.
+func isGitHistory(cmd string) bool {
+	return cmd == "git log" || cmd == "git show" || cmd == "git blame"
 }

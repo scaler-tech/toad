@@ -1077,3 +1077,12 @@ func TestValidate_MCPServerNamesAndToolsSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestQuestionModel(t *testing.T) {
+	if m := (AgentConfig{Model: "sonnet"}).QuestionModel(); m != "sonnet" {
+		t.Errorf("empty responder_model = %q, want agent.model", m)
+	}
+	if m := (AgentConfig{Model: "sonnet", ResponderModel: " opus "}).QuestionModel(); m != "opus" {
+		t.Errorf("responder_model = %q, want opus", m)
+	}
+}

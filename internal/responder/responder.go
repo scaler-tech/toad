@@ -9,6 +9,7 @@ import (
 
 	"github.com/scaler-tech/toad/internal/agent"
 	"github.com/scaler-tech/toad/internal/config"
+	"github.com/scaler-tech/toad/internal/investigation"
 )
 
 const (
@@ -39,7 +40,30 @@ type Conversation struct {
 	Surface       string
 	Repo          *config.RepoConfig
 	RepoPaths     map[string]string
+
+	// DataSources and Unavailable are set by the engine from its Tools: the
+	// usable MCP servers and the configured but unhealthy ones.
+	DataSources []investigation.DataSource
+	Unavailable []string
 }
+
+// Tools are the data sources a responder run may use besides the code: the
+// MCP servers investigations use. The zero value means code only.
+type Tools struct {
+	MCPConfigPath   string
+	AllowedMCPTools []string
+	// DataSources reports the usable servers (with their hints) and the
+	// configured but unhealthy ones, read fresh for every run. nil = none.
+	DataSources func() ([]investigation.DataSource, []string)
+}
+
+// gitHistoryCommands and gitDeniedPatterns mirror the investigation runner:
+// read-only git history, with the flags that write or read arbitrary files
+// denied (deny rules beat allow rules).
+var (
+	gitHistoryCommands = []string{"git log", "git show", "git blame"}
+	gitDeniedPatterns  = []string{"git * --output*", "git * --contents*", "git * --ext-diff*"}
+)
 
 // Engine runs the responder agent.
 type Engine struct {
@@ -47,21 +71,35 @@ type Engine struct {
 	model   string
 	timeout time.Duration
 	vcs     config.VCSConfig
+	tools   Tools
 }
 
 func New(p agent.Provider, model string, timeout time.Duration, vcs config.VCSConfig) *Engine {
 	return &Engine{agent: p, model: model, timeout: timeout, vcs: vcs}
 }
 
-// Respond runs one conversational turn and returns the parsed envelope.
+// SetTools gives every later run the MCP data sources. Call it before the
+// engine serves requests.
+func (e *Engine) SetTools(t Tools) { e.tools = t }
+
+// Respond runs one conversational turn and returns the parsed envelope. The
+// envelope's Trace records the tools the run called.
 func (e *Engine) Respond(ctx context.Context, conv Conversation) (*Envelope, error) {
+	if e.tools.DataSources != nil {
+		conv.DataSources, conv.Unavailable = e.tools.DataSources()
+	}
 	prompt := buildPrompt(conv)
 
 	runOpts := agent.RunOpts{
-		Prompt:      prompt,
-		Model:       e.model,
-		Timeout:     e.timeout,
-		Permissions: agent.PermissionReadOnly,
+		Prompt:              prompt,
+		Model:               e.model,
+		Timeout:             e.timeout,
+		Permissions:         agent.PermissionReadOnly,
+		MCPConfigPath:       e.tools.MCPConfigPath,
+		AllowedMCPTools:     e.tools.AllowedMCPTools,
+		TraceTools:          true,
+		AllowedBashCommands: append([]string(nil), gitHistoryCommands...),
+		DeniedBashPatterns:  gitDeniedPatterns,
 	}
 	if conv.Repo != nil {
 		runOpts.WorkDir = conv.Repo.Path
@@ -71,16 +109,16 @@ func (e *Engine) Respond(ctx context.Context, conv Conversation) (*Envelope, err
 	}
 	switch e.vcs.Platform {
 	case "github":
-		runOpts.AllowedBashCommands = []string{
+		runOpts.AllowedBashCommands = append(runOpts.AllowedBashCommands,
 			"gh pr view", "gh pr list", "gh pr diff", "gh pr checks",
 			"gh issue view", "gh issue list",
 			"gh search",
-		}
+		)
 	case "gitlab":
-		runOpts.AllowedBashCommands = []string{
+		runOpts.AllowedBashCommands = append(runOpts.AllowedBashCommands,
 			"glab mr view", "glab mr list", "glab mr diff",
 			"glab issue view", "glab issue list",
-		}
+		)
 	}
 
 	result, err := e.agent.Run(ctx, runOpts)
@@ -100,5 +138,7 @@ func (e *Engine) Respond(ctx context.Context, conv Conversation) (*Envelope, err
 		}
 	}
 
-	return ParseEnvelope(result.Result), nil
+	env := ParseEnvelope(result.Result)
+	env.Trace = investigation.BuildTrace(result.ToolCalls, result.Duration, result.CostUSD, e.model)
+	return env, nil
 }

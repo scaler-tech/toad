@@ -55,7 +55,14 @@ func linearAgentRespond(deps flowDeps, resp *responder.Engine) func(ctx context.
 			}
 		}
 
-		return resp.Respond(ctx, conv)
+		env, err := resp.Respond(ctx, conv)
+		if err != nil {
+			return nil, err
+		}
+		if env.Trace != nil && env.Trace.ToolCalls > 0 {
+			env.Reply += "\n\n_Checked: " + env.Trace.SourcesLine() + "_"
+		}
+		return env, nil
 	}
 }
 

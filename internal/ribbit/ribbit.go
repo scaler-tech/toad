@@ -28,6 +28,9 @@ type Response struct {
 	TicketUpdate    *responder.TicketUpdate // nil when none proposed
 	DidInvestigate  bool
 	FindingsSummary string
+	// Sources is a one-line summary of the tools the answer used
+	// ("sentry 2 · code 5"), "" when it used none.
+	Sources string
 }
 
 // PriorContext holds previous conversation context for thread follow-ups.
@@ -46,10 +49,14 @@ type Engine struct {
 // New creates a ribbit engine.
 func New(agentProvider agent.Provider, cfg *config.Config, tracker issuetracker.Tracker) *Engine {
 	return &Engine{
-		resp:    responder.New(agentProvider, cfg.Agent.Model, time.Duration(cfg.Limits.TimeoutMinutes)*time.Minute, cfg.VCS),
+		resp:    responder.New(agentProvider, cfg.Agent.QuestionModel(), time.Duration(cfg.Limits.TimeoutMinutes)*time.Minute, cfg.VCS),
 		tracker: tracker,
 	}
 }
+
+// SetTools gives the responder the MCP data sources. Call it before the
+// engine serves requests.
+func (e *Engine) SetTools(t responder.Tools) { e.resp.SetTools(t) }
 
 // maxThreadContextChars bounds how much raw thread history goes into the
 // conversation — long threads (or channel-history fallbacks) are truncated
@@ -120,7 +127,14 @@ func (e *Engine) Respond(ctx context.Context, messageText string, tr *triage.Res
 	}
 
 	note := stalenessNote(ctx, repoPath, defaultBranch)
+	var sources string
+	if env.Trace != nil && env.Trace.ToolCalls > 0 {
+		sources = env.Trace.SourcesLine()
+		note += "\n\n_Checked: " + sources + "_"
+		slog.Info("ribbit answered with tools", "trace", env.Trace.Summary())
+	}
 	return &Response{
+		Sources:         sources,
 		Text:            env.Reply + note,
 		TicketUpdate:    env.TicketUpdate,
 		DidInvestigate:  env.DidInvestigate,

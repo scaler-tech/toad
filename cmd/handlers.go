@@ -393,7 +393,15 @@ func handleTriggered(
 		defaultBranch = repo.DefaultBranch
 	}
 	slackClient.SetStatus(msg.Channel, threadTS, "Reading the codebase...")
+	// An answer that checks code and data sources can take minutes: when it
+	// is not done after a short time, say so in the thread.
+	lookingNote := time.AfterFunc(lookingIntoItDelay, func() {
+		if _, err := slackClient.ReplyInThread(msg.Channel, msg.ThreadTS(), lookingIntoItText); err != nil {
+			slog.Warn("posting looking-into-it note failed", "error", err)
+		}
+	})
 	resp, err := ribbitEngine.Respond(ctx, msg.Text, result, msg.ThreadContext, prior, repoPath, defaultBranch, repoPaths)
+	lookingNote.Stop()
 	if err != nil {
 		slog.Error("ribbit generation failed", "error", err)
 		slackClient.ClearStatus(msg.Channel, threadTS)
@@ -450,6 +458,12 @@ func handleTriggered(
 		}
 	}
 }
+
+// lookingIntoItDelay is how long a question runs before toad posts
+// lookingIntoItText in the thread.
+const lookingIntoItDelay = 20 * time.Second
+
+const lookingIntoItText = ":mag: Looking into it. I am checking the code and the data sources, which can take a few minutes."
 
 // handlePassive is the untriggered (no @mention/reaction/keyword trigger)
 // monitoring path — only reached when digest is disabled (see the caller's
