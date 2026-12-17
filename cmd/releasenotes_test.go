@@ -399,3 +399,36 @@ func TestComposeReleaseNotesMessage_WithRepoAndAgent(t *testing.T) {
 		t.Errorf("expected generated notes in message, got %q", got)
 	}
 }
+
+func TestParseCommitLog_SubjectsAndBodies(t *testing.T) {
+	out := "\x1eabc1234 feat: digest\x1fPosts a weekday digest.\n\nLists open PRs.\n\x1edef5678 fix: typo\x1f\n"
+	d := parseCommitLog(out)
+	if len(d.Subjects) != 2 || d.Subjects[0] != "abc1234 feat: digest" || d.Subjects[1] != "def5678 fix: typo" {
+		t.Fatalf("subjects = %q", d.Subjects)
+	}
+	if d.Bodies[0] != "Posts a weekday digest.\n\nLists open PRs." || d.Bodies[1] != "" {
+		t.Errorf("bodies = %q", d.Bodies)
+	}
+}
+
+func TestPrompt_IncludesCommitBodies(t *testing.T) {
+	p := buildReleaseNotesPrompt("0.2.28", "0.2.29", commitDelta{
+		Subjects: []string{"7f08737 feat(responder): research questions"},
+		Bodies:   []string{"Questions now get the MCP servers."},
+	})
+	if !strings.Contains(p, "  Questions now get the MCP servers.") {
+		t.Errorf("prompt missing the commit body: %q", p)
+	}
+	if !strings.Contains(p, "1 to 6 bullet points") {
+		t.Error("one commit must be allowed to give one bullet")
+	}
+}
+
+func TestGenerateReleaseNotesText_MetaTalkFallsBack(t *testing.T) {
+	provider := &agent.MockProvider{RunResult: &agent.RunResult{Result: "• *Research:* questions use data.\n\nI could not read the commit diff because the git command needed approval."}}
+	delta := commitDelta{Subjects: []string{"7f08737 feat(responder): research questions"}}
+	got := generateReleaseNotesText(context.Background(), provider, "haiku", "0.2.28", "0.2.29", delta)
+	if got != degradedReleaseNotes(delta) {
+		t.Errorf("notes that talk about the task must fall back, got %q", got)
+	}
+}
