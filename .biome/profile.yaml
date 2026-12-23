@@ -1,0 +1,50 @@
+# Toad's stack profile for biome (github.com/scaler-tech/biome,
+# docs/target-app-contract.md). Toad has no app to boot for a run: its tests
+# use in-memory SQLite and need no Docker, network or LLM. So a biome run here
+# is a LIGHT cell: no compose stack, no migrate/seed, no browser. The checks
+# run in one toolchain container that bind-mounts the checkout. Acceptance
+# criteria that no check can prove ship as needs-human, never green.
+stack: none
+# The golangci-lint image carries Go too, so one image runs the same four
+# checks CI's lint and test jobs do. Keep its version equal to
+# .github/workflows/ci.yml's golangci-lint `version:`.
+toolchain_image: golangci/golangci-lint:v2.10.1
+
+services:
+  - name: toad
+    path_prefix: ""
+    container: toolchain
+    no_browser: true
+    commands:
+      # gofmt -l prints the unformatted files and still exits 0: fail on output.
+      - 'out="$(gofmt -l .)"; if [ -n "$out" ]; then echo "gofmt needs to run on:"; echo "$out"; exit 1; fi'
+      - go vet ./...
+      - golangci-lint run --timeout=5m
+      - go test ./...
+  # Not run here: CI's macOS test job, -race and the cross-compile matrix.
+  # The PR's own CI (.github/workflows/ci.yml) still gates those.
+
+# A change here alters how toad is built and shipped, or who it lets in. A
+# person signs it off (the profile file itself is always included).
+protected_paths:
+  - .github/workflows/
+  - .goreleaser.yaml
+  - Dockerfile
+  # self-update: what binary toad downloads and runs
+  - internal/update/
+  # Linear OAuth app credentials
+  - internal/linearauth/
+  # the MCP server's bearer-token check
+  - internal/mcp/server.go
+protected_reason: this changes how toad is released, updates itself or authenticates callers
+
+conventions: |
+  This is toad, the Slack triage daemon. Read CLAUDE.md first. One thing in it
+  does not apply to a biome run: its Git policy. Biome commits your work on its
+  own branch and opens the PR, so do not run git commit or git push yourself,
+  and never run /release, bump the version or edit release notes; releases
+  happen after merge, through /release. Every agent run in toad is read-only
+  by design: do not add code that lets an agent write code, open PRs or file
+  anything beyond the documented ticket paths. Run `gofmt -l .` clean. Go and
+  golangci-lint are in the toolchain container, not your shell; the LIGHT
+  CELL note says how to reach it.
